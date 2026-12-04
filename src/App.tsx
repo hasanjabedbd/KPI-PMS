@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
+import * as XLSX from "xlsx";
 import { initializeApp, getApps, deleteApp } from "firebase/app";
 import {
   signInWithEmailAndPassword,
@@ -279,6 +280,15 @@ export default function App() {
   const [hrReportYear, setHrReportYear] = useState<string>(today().slice(0, 4));
   const [selectedYearForReport, setSelectedYearForReport] = useState<string>(today().slice(0, 4));
   const [generatingDeptPdf, setGeneratingDeptPdf] = useState<boolean>(false);
+
+  // HR-Only Excel (.xlsx) Template, Complete Profile + KPIs Export & Import state
+  const [hrExcelImportMode, setHrExcelImportMode] = useState<"merge" | "replace">("merge");
+  const [hrExcelImporting, setHrExcelImporting] = useState<boolean>(false);
+  const [hrExcelMsg, setHrExcelMsg] = useState<{
+    type: "info" | "success" | "danger";
+    text: string;
+  } | null>(null);
+  const hrExcelFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Auth Listener
   useEffect(() => {
@@ -698,7 +708,7 @@ export default function App() {
       extra.qualitative = {
         quantWeight: 80,
         qualWeight: 20,
-        mode: "competencies",
+        mode: "direct",
         directScorePct: 0,
         competencies: systemSettings.competencies.map((c, idx) => ({
           id: "c" + idx + "_" + Math.random().toString(36).slice(2, 6),
@@ -747,6 +757,961 @@ export default function App() {
     } catch (err: any) {
       setCreateMsg({ type: "danger", text: `Error: ${err.message}` });
       await deleteApp(secondaryApp);
+    }
+  }
+
+  // ================= HR-ONLY EXCEL (.XLSX) TEMPLATE, EXPORT & IMPORT SUITE =================
+  function buildExcelWorkbookFromProfiles(profiles: UserProfile[], isTemplate = false) {
+    const wb = XLSX.utils.book_new();
+    const curMonth = today().slice(0, 7);
+
+    // Sheet 1: Instructions & Column Guide
+    const instructionsData = [
+      {
+        "Section / Sheet": "Overview",
+        "Field / Rule": "How to Use This Workbook",
+        "Description & Examples":
+          "This Excel workbook allows HR to create new accounts, update existing employee profiles, and bulk import/export Quantitative KPIs, KRAs, and Behavioral Competencies in one file.",
+      },
+      {
+        "Section / Sheet": "1. Profiles (Sheet)",
+        "Field / Rule": "User ID (Required)",
+        "Description & Examples":
+          "Unique login username (e.g. emp01, rahim.sales). If User ID does not exist in the system, a new Firebase account & profile will be created automatically using Password. If it already exists, the profile will be updated.",
+      },
+      {
+        "Section / Sheet": "1. Profiles (Sheet)",
+        "Field / Rule": "Role",
+        "Description & Examples":
+          "Allowed values: employee, manager, hr (default is employee).",
+      },
+      {
+        "Section / Sheet": "1. Profiles (Sheet)",
+        "Field / Rule": "KRAs (Optional Column)",
+        "Description & Examples":
+          "You can enter KRAs directly in the Profiles sheet (separated by ';' or new lines, or 'KRA Title: Objective 1 | Objective 2') OR use the dedicated 'KRAs' sheet.",
+      },
+      {
+        "Section / Sheet": "2. KPIs (Sheet)",
+        "Field / Rule": "User ID & KPI Title (Required)",
+        "Description & Examples":
+          "Each row represents one Quantitative KPI linked to the employee's User ID. You can also use a single-sheet Excel file that combines Profile + KPI columns on each row.",
+      },
+      {
+        "Section / Sheet": "2. KPIs (Sheet)",
+        "Field / Rule": "Weight / Marks (Out of 80)",
+        "Description & Examples":
+          "Segment A has 80 total points. If total KPI weight for an employee is less than 80 (e.g. 60), the remaining gap (80 - 60 = 20 pts) is automatically reserved for Monthly Work Report Evaluation.",
+      },
+      {
+        "Section / Sheet": "2. KPIs (Sheet)",
+        "Field / Rule": "Scoring Direction",
+        "Description & Examples":
+          "Use 'Higher is Better' (default for sales/output) or 'Lower is Better' (for defects/cost/errors).",
+      },
+      {
+        "Section / Sheet": "3. KRAs (Sheet)",
+        "Field / Rule": "User ID & KRA Title",
+        "Description & Examples":
+          "Optional sheet to define Key Result Areas and objectives (separate multiple objectives with '|').",
+      },
+      {
+        "Section / Sheet": "4. Competencies (Sheet)",
+        "Field / Rule": "User ID & Competency Title",
+        "Description & Examples":
+          "Optional sheet for Segment B (20%) Behavioral Competencies and Supervisor Ratings (1 to 5).",
+      },
+    ];
+    const wsGuide = XLSX.utils.json_to_sheet(instructionsData);
+    wsGuide["!cols"] = [{ wch: 24 }, { wch: 30 }, { wch: 95 }];
+
+    // Sheet 2: Profiles
+    const profileRows = isTemplate
+      ? [
+          {
+            "User ID": "emp101",
+            "Full Name": "Tanvir Ahmed",
+            Password: "welcome123",
+            Role: "employee",
+            Department: "Sales & Marketing",
+            "Employee ID": "EMP-101",
+            "Job Title": "Senior Sales Executive",
+            "Factory / Office": systemSettings.offices[0] || "Corporate Office",
+            "Line Manager User ID": managersOnly[0]?.userId || "mgr01",
+            "Appraisal Cycle": "Monthly",
+            "Purpose of Role":
+              "Drive corporate revenue growth, client acquisition, and key account retention.",
+            KRAs: "Revenue Growth: Achieve monthly sales target | Client Retention: Maintain 95% retention",
+            "Qualitative Mode": "direct",
+            "Direct Qualitative Score %": 0,
+            "Effective Month": curMonth,
+            "Work Report Mark (Gap Out of 80)": "",
+            "Work Report Remarks": "",
+            "Appraisal Recommendation": "Pending Decision",
+            "Workflow Status": "draft",
+          },
+          {
+            "User ID": "emp102",
+            "Full Name": "Nusrat Jahan",
+            Password: "welcome123",
+            Role: "employee",
+            Department: "Operations",
+            "Employee ID": "EMP-102",
+            "Job Title": "Operations Coordinator",
+            "Factory / Office": systemSettings.offices[0] || "Corporate Office",
+            "Line Manager User ID": managersOnly[0]?.userId || "mgr01",
+            "Appraisal Cycle": "Monthly",
+            "Purpose of Role":
+              "Coordinate daily operations, dispatch schedules, and cross-functional reporting.",
+            KRAs: "Operational Efficiency: Timely daily coordination; Quality Compliance: Zero dispatch errors",
+            "Qualitative Mode": "direct",
+            "Direct Qualitative Score %": 0,
+            "Effective Month": curMonth,
+            "Work Report Mark (Gap Out of 80)": 16,
+            "Work Report Remarks": "60 marks assigned to KPIs; remaining 20 marks evaluated from Daily Work Reports.",
+            "Appraisal Recommendation": "Pending Decision",
+            "Workflow Status": "draft",
+          },
+        ]
+      : profiles.map((u) => {
+          const krasFormatted = (u.kras || [])
+            .map((k) => {
+              const objs = (k.objectives || []).map((o) => o.text).filter(Boolean).join(" | ");
+              return objs ? `${k.title}: ${objs}` : k.title;
+            })
+            .join("; ");
+          const qual = u.qualitative;
+          const wrEval = getEmployeeWorkReportEval(u);
+          return {
+            "User ID": u.userId || "",
+            "Full Name": u.name || "",
+            Password: u.authSecret || "welcome123",
+            Role: u.role || "employee",
+            Department: u.dept || "",
+            "Employee ID": u.employeeCode || "",
+            "Job Title": u.title || "",
+            "Factory / Office": u.factory || systemSettings.offices[0] || "Corporate Office",
+            "Line Manager User ID": u.managerUserId || "",
+            "Appraisal Cycle": u.appraisalCycle || "Monthly",
+            "Purpose of Role": u.purpose || "",
+            KRAs: krasFormatted,
+            "Qualitative Mode": qual?.mode || "direct",
+            "Direct Qualitative Score %": qual?.directScorePct ?? 0,
+            "Effective Month": qual?.effectiveMonth || wrEval?.effectiveMonth || curMonth,
+            "Work Report Mark (Gap Out of 80)":
+              wrEval && typeof wrEval.score === "number" ? wrEval.score : "",
+            "Work Report Remarks": wrEval?.remarks || "",
+            "Appraisal Recommendation": qual?.recommendation || "Pending Decision",
+            "Workflow Status": qual?.workflowStatus || "draft",
+          };
+        });
+
+    const wsProfiles = XLSX.utils.json_to_sheet(profileRows);
+    wsProfiles["!cols"] = [
+      { wch: 16 },
+      { wch: 24 },
+      { wch: 16 },
+      { wch: 12 },
+      { wch: 20 },
+      { wch: 14 },
+      { wch: 24 },
+      { wch: 18 },
+      { wch: 20 },
+      { wch: 15 },
+      { wch: 42 },
+      { wch: 45 },
+      { wch: 16 },
+      { wch: 22 },
+      { wch: 15 },
+      { wch: 26 },
+      { wch: 34 },
+      { wch: 26 },
+      { wch: 16 },
+    ];
+
+    // Sheet 3: KPIs
+    const kpiRows: Record<string, any>[] = [];
+    if (isTemplate) {
+      kpiRows.push(
+        {
+          "User ID": "emp101",
+          "Employee Name": "Tanvir Ahmed",
+          "KPI Title": "Monthly Corporate Sales Revenue",
+          Target: 500000,
+          "Current / Achieved": 425000,
+          Unit: "BDT",
+          Frequency: "Monthly",
+          "Weight / Marks (Out of 80)": 50,
+          "Effective Month": curMonth,
+          "Scoring Direction": "Higher is Better",
+          Deadline: `${curMonth}-28`,
+        },
+        {
+          "User ID": "emp101",
+          "Employee Name": "Tanvir Ahmed",
+          "KPI Title": "New Enterprise Client Onboarding",
+          Target: 10,
+          "Current / Achieved": 9,
+          Unit: "clients",
+          Frequency: "Monthly",
+          "Weight / Marks (Out of 80)": 30,
+          "Effective Month": curMonth,
+          "Scoring Direction": "Higher is Better",
+          Deadline: `${curMonth}-28`,
+        },
+        {
+          "User ID": "emp102",
+          "Employee Name": "Nusrat Jahan",
+          "KPI Title": "On-Time Order Dispatch Rate",
+          Target: 98,
+          "Current / Achieved": 96,
+          Unit: "%",
+          Frequency: "Monthly",
+          "Weight / Marks (Out of 80)": 60,
+          "Effective Month": curMonth,
+          "Scoring Direction": "Higher is Better",
+          Deadline: `${curMonth}-28`,
+        }
+      );
+    } else {
+      profiles.forEach((u) => {
+        (u.kpis || []).forEach((k) => {
+          kpiRows.push({
+            "User ID": u.userId || "",
+            "Employee Name": u.name || "",
+            "KPI Title": k.title || "",
+            Target: Number(k.target) || 0,
+            "Current / Achieved": Number(k.current) || 0,
+            Unit: k.unit || "%",
+            Frequency: k.frequency || "Monthly",
+            "Weight / Marks (Out of 80)": Number(k.weight) || 0,
+            "Effective Month": k.effectiveMonth || curMonth,
+            "Scoring Direction": k.lowerIsBetter ? "Lower is Better" : "Higher is Better",
+            Deadline: k.deadline || "",
+          });
+        });
+      });
+    }
+
+    const wsKpis = XLSX.utils.json_to_sheet(
+      kpiRows.length > 0
+        ? kpiRows
+        : [
+            {
+              "User ID": "",
+              "Employee Name": "",
+              "KPI Title": "",
+              Target: 100,
+              "Current / Achieved": 0,
+              Unit: "%",
+              Frequency: "Monthly",
+              "Weight / Marks (Out of 80)": 20,
+              "Effective Month": curMonth,
+              "Scoring Direction": "Higher is Better",
+              Deadline: "",
+            },
+          ]
+    );
+    wsKpis["!cols"] = [
+      { wch: 16 },
+      { wch: 24 },
+      { wch: 36 },
+      { wch: 14 },
+      { wch: 18 },
+      { wch: 12 },
+      { wch: 14 },
+      { wch: 24 },
+      { wch: 16 },
+      { wch: 18 },
+      { wch: 14 },
+    ];
+
+    // Sheet 4: KRAs
+    const kraRows: Record<string, any>[] = [];
+    if (isTemplate) {
+      kraRows.push(
+        {
+          "User ID": "emp101",
+          "Employee Name": "Tanvir Ahmed",
+          "KRA Title": "Revenue Growth & Market Expansion",
+          "Objectives (Separated by |)":
+            "Achieve monthly B2B revenue target | Expand enterprise client portfolio",
+        },
+        {
+          "User ID": "emp102",
+          "Employee Name": "Nusrat Jahan",
+          "KRA Title": "Operational Excellence",
+          "Objectives (Separated by |)":
+            "Maintain 98%+ on-time delivery | Submit accurate daily operational logs",
+        }
+      );
+    } else {
+      profiles.forEach((u) => {
+        (u.kras || []).forEach((kra) => {
+          kraRows.push({
+            "User ID": u.userId || "",
+            "Employee Name": u.name || "",
+            "KRA Title": kra.title || "",
+            "Objectives (Separated by |)": (kra.objectives || [])
+              .map((o) => o.text)
+              .filter(Boolean)
+              .join(" | "),
+          });
+        });
+      });
+    }
+    const wsKras = XLSX.utils.json_to_sheet(
+      kraRows.length > 0
+        ? kraRows
+        : [
+            {
+              "User ID": "",
+              "Employee Name": "",
+              "KRA Title": "",
+              "Objectives (Separated by |)": "",
+            },
+          ]
+    );
+    wsKras["!cols"] = [{ wch: 16 }, { wch: 24 }, { wch: 34 }, { wch: 60 }];
+
+    // Sheet 5: Competencies
+    const compRows: Record<string, any>[] = [];
+    if (isTemplate) {
+      systemSettings.competencies.slice(0, 4).forEach((cTitle) => {
+        compRows.push({
+          "User ID": "emp101",
+          "Employee Name": "Tanvir Ahmed",
+          "Competency Title": cTitle,
+          "Supervisor Rating (1-5)": 4,
+          "Employee Self-Rating (1-5)": 4,
+          Weight: 1,
+          "Effective Month": curMonth,
+        });
+      });
+    } else {
+      profiles.forEach((u) => {
+        const comps = u.qualitative?.competencies || [];
+        comps.forEach((c) => {
+          compRows.push({
+            "User ID": u.userId || "",
+            "Employee Name": u.name || "",
+            "Competency Title": c.title || "",
+            "Supervisor Rating (1-5)": c.rating ?? 3,
+            "Employee Self-Rating (1-5)": c.selfRating ?? "",
+            Weight: c.weight ?? 1,
+            "Effective Month": c.effectiveMonth || u.qualitative?.effectiveMonth || curMonth,
+          });
+        });
+      });
+    }
+    const wsComps = XLSX.utils.json_to_sheet(
+      compRows.length > 0
+        ? compRows
+        : [
+            {
+              "User ID": "",
+              "Employee Name": "",
+              "Competency Title": "",
+              "Supervisor Rating (1-5)": 3,
+              "Employee Self-Rating (1-5)": "",
+              Weight: 1,
+              "Effective Month": curMonth,
+            },
+          ]
+    );
+    wsComps["!cols"] = [
+      { wch: 16 },
+      { wch: 24 },
+      { wch: 34 },
+      { wch: 22 },
+      { wch: 24 },
+      { wch: 10 },
+      { wch: 16 },
+    ];
+
+    XLSX.utils.book_append_sheet(wb, wsProfiles, "Profiles");
+    XLSX.utils.book_append_sheet(wb, wsKpis, "KPIs");
+    XLSX.utils.book_append_sheet(wb, wsKras, "KRAs");
+    XLSX.utils.book_append_sheet(wb, wsComps, "Competencies");
+    XLSX.utils.book_append_sheet(wb, wsGuide, "Instructions");
+
+    return wb;
+  }
+
+  function handleHrDownloadExcelTemplate() {
+    if (currentProfile?.role !== "hr") return;
+    const wb = buildExcelWorkbookFromProfiles([], true);
+    XLSX.writeFile(wb, `KPI_Ledger_Complete_Profile_KPI_Template.xlsx`);
+    setHrExcelMsg({
+      type: "info",
+      text: "Downloaded Excel Template (KPI_Ledger_Complete_Profile_KPI_Template.xlsx) with sample Profiles, KPIs, KRAs, Competencies, and Instructions.",
+    });
+  }
+
+  function handleHrExportSingleProfileExcel(u: UserProfile) {
+    if (currentProfile?.role !== "hr") return;
+    const wb = buildExcelWorkbookFromProfiles([u], false);
+    const cleanId = (u.userId || u.name || "profile").replace(/[^a-zA-Z0-9_-]/g, "_");
+    XLSX.writeFile(wb, `KPI_Ledger_Profile_${cleanId}_${today()}.xlsx`);
+    setHrExcelMsg({
+      type: "success",
+      text: `Exported complete profile & KPIs for ${u.name} (${u.userId}) to Excel.`,
+    });
+  }
+
+  function handleHrExportAllProfilesExcel(targetList?: UserProfile[]) {
+    if (currentProfile?.role !== "hr") return;
+    const listToExport = targetList && targetList.length > 0 ? targetList : allUsers;
+    const wb = buildExcelWorkbookFromProfiles(listToExport, false);
+    XLSX.writeFile(wb, `KPI_Ledger_All_Profiles_And_KPIs_${today()}.xlsx`);
+    setHrExcelMsg({
+      type: "success",
+      text: `Exported ${listToExport.length} complete profile(s) with all KPIs, KRAs, and Competencies to Excel.`,
+    });
+  }
+
+  function getRowVal(row: Record<string, any>, candidateKeys: string[]): string {
+    const rowKeys = Object.keys(row);
+    for (const candidate of candidateKeys) {
+      const normCand = candidate.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const foundKey = rowKeys.find(
+        (rk) => rk.toLowerCase().replace(/[^a-z0-9]/g, "") === normCand
+      );
+      if (foundKey !== undefined && row[foundKey] !== undefined && row[foundKey] !== null) {
+        return String(row[foundKey]).trim();
+      }
+    }
+    return "";
+  }
+
+  function parseKraTextString(rawKraStr: string): KraItem[] {
+    if (!rawKraStr.trim()) return [];
+    return rawKraStr
+      .split(/[;\n]+/)
+      .map((chunk) => chunk.trim())
+      .filter(Boolean)
+      .map((chunk, idx) => {
+        const colonIdx = chunk.indexOf(":");
+        const title = (colonIdx >= 0 ? chunk.slice(0, colonIdx) : chunk).trim();
+        const objPart = colonIdx >= 0 ? chunk.slice(colonIdx + 1).trim() : "";
+        const objectives = objPart
+          ? objPart
+              .split("|")
+              .map((o) => o.trim())
+              .filter(Boolean)
+              .map((o, oIdx) => ({
+                id: `obj_${Date.now()}_${idx}_${oIdx}_${Math.random().toString(36).slice(2, 5)}`,
+                text: o,
+              }))
+          : [];
+        return {
+          id: `kra_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+          title,
+          objectives,
+        };
+      })
+      .filter((k) => Boolean(k.title));
+  }
+
+  async function handleHrImportExcelFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || currentProfile?.role !== "hr") return;
+    e.target.value = "";
+
+    setHrExcelImporting(true);
+    setHrExcelMsg({
+      type: "info",
+      text: `Reading "${file.name}" and importing profiles & KPIs… Please wait.`,
+    });
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const wb = XLSX.read(buffer, { type: "array" });
+
+      interface ImportedUserBundle {
+        userId: string;
+        name?: string;
+        password?: string;
+        role?: "employee" | "manager" | "hr";
+        dept?: string;
+        employeeCode?: string;
+        title?: string;
+        factory?: string;
+        managerUserId?: string;
+        appraisalCycle?: string;
+        purpose?: string;
+        qualMode?: "competencies" | "direct";
+        directScorePct?: number;
+        effectiveMonth?: string;
+        workReportScore?: number;
+        workReportRemarks?: string;
+        recommendation?: string;
+        workflowStatus?: AppraisalWorkflowStatus;
+        kpis: KpiItem[];
+        kras: KraItem[];
+        competencies: CompetencyItem[];
+      }
+
+      const bundles = new Map<string, ImportedUserBundle>();
+      const ensureBundle = (rawUserId: string): ImportedUserBundle => {
+        const cleanId = rawUserId.trim();
+        const key = cleanId.toLowerCase();
+        let b = bundles.get(key);
+        if (!b) {
+          b = {
+            userId: cleanId,
+            kpis: [],
+            kras: [],
+            competencies: [],
+          };
+          bundles.set(key, b);
+        }
+        return b;
+      };
+
+      const applyProfileRowToBundle = (row: Record<string, any>, b: ImportedUserBundle) => {
+        const name = getRowVal(row, ["Full Name", "Employee Name", "Name", "userName"]);
+        const password = getRowVal(row, ["Password", "Temporary Password", "authSecret", "Pass"]);
+        const roleRaw = getRowVal(row, ["Role", "Account Role", "User Role"]).toLowerCase();
+        const dept = getRowVal(row, ["Department", "Dept"]);
+        const empCode = getRowVal(row, ["Employee ID", "Employee Code", "Emp ID", "Emp Code", "employeeCode"]);
+        const title = getRowVal(row, ["Job Title", "Designation", "Title", "Position"]);
+        const factory = getRowVal(row, ["Factory / Office", "Factory", "Office", "Location", "Branch"]);
+        const managerUserId = getRowVal(row, ["Line Manager User ID", "Line Manager", "Manager User ID", "Manager", "managerUserId"]);
+        const cycle = getRowVal(row, ["Appraisal Cycle", "Cycle"]);
+        const purpose = getRowVal(row, ["Purpose of Role", "Job Purpose", "Purpose"]);
+        const krasInline = getRowVal(row, ["KRAs", "KRA", "Key Result Areas"]);
+        const qualModeRaw = getRowVal(row, ["Qualitative Mode", "Qual Mode"]).toLowerCase();
+        const directScoreRaw = getRowVal(row, ["Direct Qualitative Score %", "Direct Score %", "directScorePct"]);
+        const effMonth = getRowVal(row, ["Effective Month", "Month", "effectiveMonth"]);
+        const wrScoreRaw = getRowVal(row, [
+          "Work Report Mark (Gap Out of 80)",
+          "Work Report Mark",
+          "Work Report Score",
+          "workReportScore",
+        ]);
+        const wrRemarks = getRowVal(row, ["Work Report Remarks", "Work Report Note", "workReportRemarks"]);
+        const recommendation = getRowVal(row, ["Appraisal Recommendation", "Recommendation"]);
+        const wfStatusRaw = getRowVal(row, ["Workflow Status", "Appraisal Status", "workflowStatus"]);
+
+        if (name) b.name = name;
+        if (password) b.password = password;
+        if (roleRaw === "hr" || roleRaw === "manager" || roleRaw === "employee") {
+          b.role = roleRaw;
+        }
+        if (dept) b.dept = dept;
+        if (empCode) b.employeeCode = empCode;
+        if (title) b.title = title;
+        if (factory) b.factory = factory;
+        if (managerUserId) b.managerUserId = managerUserId;
+        if (cycle) b.appraisalCycle = cycle;
+        if (purpose) b.purpose = purpose;
+        if (qualModeRaw === "direct" || qualModeRaw === "competencies") {
+          b.qualMode = qualModeRaw;
+        }
+        if (directScoreRaw !== "" && !Number.isNaN(Number(directScoreRaw))) {
+          b.directScorePct = Math.max(0, Math.min(100, Number(directScoreRaw)));
+        }
+        if (effMonth && /^\d{4}-\d{2}$/.test(effMonth)) {
+          b.effectiveMonth = effMonth;
+        }
+        if (wrScoreRaw !== "" && !Number.isNaN(Number(wrScoreRaw))) {
+          b.workReportScore = Math.max(0, Math.min(80, Number(wrScoreRaw)));
+        }
+        if (wrRemarks) b.workReportRemarks = wrRemarks;
+        if (recommendation) b.recommendation = recommendation;
+        if (
+          wfStatusRaw === "draft" ||
+          wfStatusRaw === "self_submitted" ||
+          wfStatusRaw === "manager_reviewed" ||
+          wfStatusRaw === "hr_approved"
+        ) {
+          b.workflowStatus = wfStatusRaw;
+        }
+        if (krasInline) {
+          const parsedInlineKras = parseKraTextString(krasInline);
+          parsedInlineKras.forEach((pk) => {
+            if (!b.kras.some((ek) => ek.title.toLowerCase() === pk.title.toLowerCase())) {
+              b.kras.push(pk);
+            }
+          });
+        }
+      };
+
+      const applyKpiRowToBundle = (row: Record<string, any>, b: ImportedUserBundle) => {
+        const kpiTitle = getRowVal(row, ["KPI Title", "KPI Metric", "KPI Name", "KPI", "Metric"]);
+        if (!kpiTitle) return;
+        const kpiId =
+          getRowVal(row, ["KPI ID", "kpiId"]) ||
+          `kpi_${Date.now()}_${b.kpis.length}_${Math.random().toString(36).slice(2, 6)}`;
+        const targetRaw = getRowVal(row, ["Target", "KPI Target", "Goal"]);
+        const currentRaw = getRowVal(row, ["Current / Achieved", "Achieved", "Current", "Actual"]);
+        const unit = getRowVal(row, ["Unit", "KPI Unit"]) || systemSettings.kpiUnits[0] || "%";
+        const frequency = getRowVal(row, ["Frequency", "KPI Frequency", "Freq"]) || "Monthly";
+        const weightRaw = getRowVal(row, [
+          "Weight / Marks (Out of 80)",
+          "KPI Weight",
+          "Weight %",
+          "Weight",
+          "Marks",
+        ]);
+        const effMonth = getRowVal(row, ["Effective Month", "KPI Effective Month", "Month"]) || today().slice(0, 7);
+        const dirRaw = getRowVal(row, ["Scoring Direction", "Direction", "Lower Is Better"]).toLowerCase();
+        const deadline = getRowVal(row, ["Deadline", "KPI Deadline", "Due Date"]);
+
+        const lowerIsBetter =
+          dirRaw.includes("lower") || dirRaw === "true" || dirRaw === "yes" || dirRaw === "1";
+
+        b.kpis.push({
+          id: kpiId,
+          title: kpiTitle,
+          target: Math.max(0.01, Number(targetRaw) || 100),
+          current: Number(currentRaw) || 0,
+          unit,
+          frequency,
+          weight: Math.max(1, Number(weightRaw) || 20),
+          effectiveMonth: /^\d{4}-\d{2}$/.test(effMonth) ? effMonth : today().slice(0, 7),
+          lowerIsBetter,
+          ...(deadline ? { deadline } : {}),
+        });
+      };
+
+      // Parse all sheets intelligently (supports multi-sheet workbook AND single combined sheet)
+      for (const sheetName of wb.SheetNames) {
+        const normSheet = sheetName.toLowerCase();
+        if (normSheet.includes("instruction") || normSheet.includes("guide")) continue;
+
+        const ws = wb.Sheets[sheetName];
+        const rows = XLSX.utils.sheet_to_json<Record<string, any>>(ws, { defval: "" });
+        if (!rows || rows.length === 0) continue;
+
+        for (const row of rows) {
+          const userId = getRowVal(row, ["User ID", "Username", "userId", "Login ID", "User"]);
+          if (!userId) continue;
+          const b = ensureBundle(userId);
+
+          if (normSheet.includes("kra")) {
+            const kraTitle = getRowVal(row, ["KRA Title", "KRA", "Key Result Area"]);
+            const objsStr = getRowVal(row, ["Objectives (Separated by |)", "Objectives", "Objective"]);
+            if (kraTitle) {
+              const objectives = objsStr
+                ? objsStr
+                    .split("|")
+                    .map((o) => o.trim())
+                    .filter(Boolean)
+                    .map((o, idx) => ({
+                      id: `obj_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+                      text: o,
+                    }))
+                : [];
+              const existingKra = b.kras.find((k) => k.title.toLowerCase() === kraTitle.toLowerCase());
+              if (existingKra) {
+                existingKra.objectives = [...existingKra.objectives, ...objectives];
+              } else {
+                b.kras.push({
+                  id: `kra_${Date.now()}_${b.kras.length}_${Math.random().toString(36).slice(2, 5)}`,
+                  title: kraTitle,
+                  objectives,
+                });
+              }
+            }
+            continue;
+          }
+
+          if (normSheet.includes("comp")) {
+            const compTitle = getRowVal(row, ["Competency Title", "Behavioral Competency", "Competency"]);
+            if (compTitle) {
+              const ratingRaw = Number(getRowVal(row, ["Supervisor Rating (1-5)", "Supervisor Rating", "Rating"]));
+              const selfRaw = Number(getRowVal(row, ["Employee Self-Rating (1-5)", "Self Rating", "selfRating"]));
+              const weightRaw = Number(getRowVal(row, ["Weight", "Competency Weight"]));
+              const effMonth = getRowVal(row, ["Effective Month", "Month"]);
+              const compItem: CompetencyItem = {
+                id: `comp_${Date.now()}_${b.competencies.length}_${Math.random().toString(36).slice(2, 5)}`,
+                title: compTitle,
+                rating: !Number.isNaN(ratingRaw) && ratingRaw >= 1 && ratingRaw <= 5 ? Math.round(ratingRaw) : 3,
+                weight: !Number.isNaN(weightRaw) && weightRaw > 0 ? weightRaw : 1,
+                ...(effMonth && /^\d{4}-\d{2}$/.test(effMonth) ? { effectiveMonth: effMonth } : {}),
+                ...(!Number.isNaN(selfRaw) && selfRaw >= 1 && selfRaw <= 5 ? { selfRating: Math.round(selfRaw) } : {}),
+              };
+              const existingIdx = b.competencies.findIndex(
+                (c) =>
+                  c.title.toLowerCase() === compItem.title.toLowerCase() &&
+                  (c.effectiveMonth || "") === (compItem.effectiveMonth || "")
+              );
+              if (existingIdx >= 0) {
+                b.competencies[existingIdx] = compItem;
+              } else {
+                b.competencies.push(compItem);
+              }
+            }
+            continue;
+          }
+
+          // For "Profiles", "KPIs", or any custom combined sheet: extract both profile metadata and KPI fields if present
+          applyProfileRowToBundle(row, b);
+          applyKpiRowToBundle(row, b);
+        }
+      }
+
+      if (bundles.size === 0) {
+        setHrExcelMsg({
+          type: "danger",
+          text: "No valid rows with a 'User ID' column were found in the uploaded Excel file.",
+        });
+        setHrExcelImporting(false);
+        return;
+      }
+
+      // Secondary Firebase App for creating new user accounts without logging out HR
+      const existingSec = getApps().find((a) => a.name === "ExcelImportWorker");
+      if (existingSec) await deleteApp(existingSec);
+      const workerApp = initializeApp(firebaseConfig, "ExcelImportWorker");
+      const workerAuth = getAuth(workerApp);
+
+      let createdProfilesCount = 0;
+      let updatedProfilesCount = 0;
+      let totalKpisImported = 0;
+
+      for (const [, bundle] of bundles) {
+        const existingUser = allUsers.find(
+          (u) => (u.userId || "").trim().toLowerCase() === bundle.userId.toLowerCase()
+        );
+
+        if (existingUser && existingUser._uid) {
+          // Update existing profile
+          const uid = existingUser._uid;
+          let nextKpis: KpiItem[] = [...(existingUser.kpis || [])];
+          if (bundle.kpis.length > 0) {
+            if (hrExcelImportMode === "replace") {
+              nextKpis = bundle.kpis;
+            } else {
+              // Merge by KPI Title + Effective Month (or KPI ID)
+              bundle.kpis.forEach((impKpi) => {
+                const matchIdx = nextKpis.findIndex(
+                  (ek) =>
+                    (impKpi.id && ek.id === impKpi.id) ||
+                    (ek.title.trim().toLowerCase() === impKpi.title.trim().toLowerCase() &&
+                      (ek.effectiveMonth || "") === (impKpi.effectiveMonth || ""))
+                );
+                if (matchIdx >= 0) {
+                  nextKpis[matchIdx] = { ...nextKpis[matchIdx], ...impKpi, id: nextKpis[matchIdx].id };
+                } else {
+                  nextKpis.push(impKpi);
+                }
+              });
+            }
+            totalKpisImported += bundle.kpis.length;
+          }
+
+          let nextKras: KraItem[] = [...(existingUser.kras || [])];
+          if (bundle.kras.length > 0) {
+            if (hrExcelImportMode === "replace") {
+              nextKras = bundle.kras;
+            } else {
+              bundle.kras.forEach((impKra) => {
+                const matchIdx = nextKras.findIndex(
+                  (ek) => ek.title.trim().toLowerCase() === impKra.title.trim().toLowerCase()
+                );
+                if (matchIdx >= 0) {
+                  nextKras[matchIdx] = impKra;
+                } else {
+                  nextKras.push(impKra);
+                }
+              });
+            }
+          }
+
+          const effMonth = bundle.effectiveMonth || existingUser.qualitative?.effectiveMonth || today().slice(0, 7);
+          const baseQual: QualitativeAssessment = existingUser.qualitative || {
+            quantWeight: 80,
+            qualWeight: 20,
+            mode: "direct",
+            directScorePct: 0,
+            competencies: systemSettings.competencies.map((c, idx) => ({
+              id: `c_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              title: c,
+              rating: 3,
+              weight: 1,
+            })),
+          };
+
+          let nextComps = [...(baseQual.competencies || [])];
+          if (bundle.competencies.length > 0) {
+            if (hrExcelImportMode === "replace") {
+              nextComps = bundle.competencies;
+            } else {
+              bundle.competencies.forEach((impC) => {
+                const cIdx = nextComps.findIndex(
+                  (ec) => ec.title.trim().toLowerCase() === impC.title.trim().toLowerCase()
+                );
+                if (cIdx >= 0) {
+                  nextComps[cIdx] = { ...nextComps[cIdx], ...impC, id: nextComps[cIdx].id };
+                } else {
+                  nextComps.push(impC);
+                }
+              });
+            }
+          }
+
+          const nextQual: QualitativeAssessment = {
+            ...baseQual,
+            mode: bundle.qualMode || baseQual.mode || "direct",
+            directScorePct:
+              bundle.directScorePct !== undefined ? bundle.directScorePct : baseQual.directScorePct || 0,
+            effectiveMonth: effMonth,
+            competencies: nextComps,
+            recommendation: bundle.recommendation || baseQual.recommendation || "Pending Decision",
+            workflowStatus: bundle.workflowStatus || baseQual.workflowStatus || "draft",
+          };
+
+          const updatePayload: Record<string, any> = {
+            name: bundle.name || existingUser.name,
+            role: bundle.role || existingUser.role || "employee",
+            dept: bundle.dept !== undefined ? bundle.dept : existingUser.dept || "",
+            employeeCode:
+              bundle.employeeCode !== undefined ? bundle.employeeCode : existingUser.employeeCode || "",
+            title: bundle.title !== undefined ? bundle.title : existingUser.title || "",
+            factory:
+              bundle.factory || existingUser.factory || systemSettings.offices[0] || "Corporate Office",
+            managerUserId:
+              bundle.managerUserId !== undefined ? bundle.managerUserId : existingUser.managerUserId || "",
+            appraisalCycle: bundle.appraisalCycle || existingUser.appraisalCycle || "Monthly",
+            purpose: bundle.purpose !== undefined ? bundle.purpose : existingUser.purpose || "",
+            kpis: nextKpis,
+            kras: nextKras,
+            qualitative: nextQual,
+            qualitativeByMonth: {
+              ...(existingUser.qualitativeByMonth || {}),
+              [effMonth]: nextQual,
+            },
+            lastUpdate: today(),
+          };
+
+          if (bundle.workReportScore !== undefined) {
+            const wrEval: WorkReportEvaluation = {
+              score: bundle.workReportScore,
+              effectiveMonth: effMonth,
+              remarks: bundle.workReportRemarks || "",
+              evaluatedBy: `${currentProfile.name} (HR Excel Import)`,
+              evaluatedAt: today(),
+            };
+            updatePayload.workReportEval = wrEval;
+            updatePayload.workReportEvalByMonth = {
+              ...(existingUser.workReportEvalByMonth || {}),
+              [effMonth]: wrEval,
+            };
+          }
+
+          await updateDoc(doc(db, "users", uid), updatePayload);
+          updatedProfilesCount++;
+        } else {
+          // Create brand new Firebase Auth account + Firestore UserProfile
+          const passwordToUse =
+            bundle.password && bundle.password.length >= 6 ? bundle.password : "welcome123";
+          const roleToUse = bundle.role || "employee";
+          const effMonth = bundle.effectiveMonth || today().slice(0, 7);
+
+          let targetUid = "";
+          try {
+            const cred = await createUserWithEmailAndPassword(
+              workerAuth,
+              toFakeEmail(bundle.userId),
+              passwordToUse
+            );
+            targetUid = cred.user.uid;
+            await signOut(workerAuth);
+          } catch (authErr: any) {
+            if (authErr?.code === "auth/email-already-in-use") {
+              try {
+                const signCred = await signInWithEmailAndPassword(
+                  workerAuth,
+                  toFakeEmail(bundle.userId),
+                  passwordToUse
+                );
+                targetUid = signCred.user.uid;
+                await signOut(workerAuth);
+              } catch (_) {
+                targetUid = `imported_${bundle.userId.toLowerCase().replace(/[^a-z0-9]/g, "")}_${Date.now()}`;
+              }
+            } else {
+              targetUid = `imported_${bundle.userId.toLowerCase().replace(/[^a-z0-9]/g, "")}_${Date.now()}`;
+            }
+          }
+
+          const defaultComps: CompetencyItem[] =
+            bundle.competencies.length > 0
+              ? bundle.competencies
+              : systemSettings.competencies.map((c, idx) => ({
+                  id: `c_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+                  title: c,
+                  rating: 3,
+                  weight: 1,
+                }));
+
+          const newQual: QualitativeAssessment = {
+            quantWeight: 80,
+            qualWeight: 20,
+            mode: bundle.qualMode || "direct",
+            directScorePct: bundle.directScorePct ?? 0,
+            effectiveMonth: effMonth,
+            competencies: defaultComps,
+            recommendation: bundle.recommendation || "Pending Decision",
+            workflowStatus: bundle.workflowStatus || "draft",
+          };
+
+          const newDocPayload: Record<string, any> = {
+            userId: bundle.userId,
+            name: bundle.name || bundle.userId,
+            role: roleToUse,
+            dept: bundle.dept || "General",
+            authSecret: passwordToUse,
+            employeeCode: bundle.employeeCode || "",
+            title: bundle.title || (roleToUse === "manager" ? "Line Manager" : "Employee"),
+            factory: bundle.factory || systemSettings.offices[0] || "Corporate Office",
+            managerUserId: bundle.managerUserId || "",
+            appraisalCycle: bundle.appraisalCycle || "Monthly",
+            purpose: bundle.purpose || "",
+            kras: bundle.kras,
+            kpis: bundle.kpis,
+            qualitative: newQual,
+            qualitativeByMonth: { [effMonth]: newQual },
+            createdAt: new Date().toISOString(),
+            lastUpdate: today(),
+          };
+
+          if (bundle.workReportScore !== undefined) {
+            const wrEval: WorkReportEvaluation = {
+              score: bundle.workReportScore,
+              effectiveMonth: effMonth,
+              remarks: bundle.workReportRemarks || "",
+              evaluatedBy: `${currentProfile.name} (HR Excel Import)`,
+              evaluatedAt: today(),
+            };
+            newDocPayload.workReportEval = wrEval;
+            newDocPayload.workReportEvalByMonth = { [effMonth]: wrEval };
+          }
+
+          await setDoc(doc(db, "users", targetUid), newDocPayload);
+          createdProfilesCount++;
+          totalKpisImported += bundle.kpis.length;
+        }
+      }
+
+      await deleteApp(workerApp);
+      await fetchAllUsers();
+
+      setHrExcelMsg({
+        type: "success",
+        text: `Excel Import Complete! Created ${createdProfilesCount} new profile(s), updated ${updatedProfilesCount} existing profile(s), and imported ${totalKpisImported} KPI(s).`,
+      });
+    } catch (err: any) {
+      console.error("Excel import error:", err);
+      setHrExcelMsg({
+        type: "danger",
+        text: `Failed to import Excel file: ${err?.message || "Invalid file format"}`,
+      });
+    } finally {
+      setHrExcelImporting(false);
     }
   }
 
@@ -948,7 +1913,7 @@ export default function App() {
     return {
       quantWeight: 80,
       qualWeight: 20,
-      mode: existing?.mode || "competencies",
+      mode: existing?.mode || "direct",
       directScorePct: existing?.directScorePct ?? 0,
       competencies: existing?.competencies || [],
       strengths: existing?.strengths || "",
@@ -5292,6 +6257,16 @@ export default function App() {
                   </button>
                 </>
               )}
+              {currentProfile?.role === "hr" && (
+                <button
+                  type="button"
+                  className="btn-link"
+                  style={{ color: "#107c10", fontWeight: 700 }}
+                  onClick={() => handleHrExportSingleProfileExcel(u)}
+                >
+                  ⬇ Export Complete Profile &amp; KPIs (.xlsx)
+                </button>
+              )}
               {opts.canDelete && confirmDeleteUid !== uid && (
                 <button className="btn-link-red" onClick={() => setConfirmDeleteUid(uid)}>
                   Delete Account
@@ -6621,6 +7596,16 @@ export default function App() {
                   >
                     Export Work Log CSV
                   </button>
+                  {currentProfile?.role === "hr" && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      style={{ borderColor: "#107c10", color: "#107c10", fontWeight: 700 }}
+                      onClick={() => handleHrExportSingleProfileExcel(detailEmp)}
+                    >
+                      ⬇ Export Profile &amp; KPIs (.xlsx)
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-primary btn-sm"
@@ -8196,16 +9181,122 @@ export default function App() {
               <div>
                 <div className="page-title">All Accounts & PMS Quality Control ({allUsers.length})</div>
                 <div className="page-sub">
-                  Search, filter, audit KPI weight compliance, manage Quantitative KPIs (80%), and finalize Qualitative Evaluations (20%)
+                  Search, filter, bulk import/export complete Employee Profiles &amp; KPIs via Excel (.xlsx), and finalize appraisals
                 </div>
               </div>
-              <button
-                className="btn-primary btn-sm"
-                style={{ width: "auto", marginTop: 0 }}
-                onClick={() => setActiveTab("create_account")}
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <button
+                  className="btn-primary btn-sm"
+                  style={{ width: "auto", marginTop: 0 }}
+                  onClick={() => setActiveTab("create_account")}
+                >
+                  + Create New Account
+                </button>
+              </div>
+            </div>
+
+            {/* HR-Only Excel (.xlsx) Complete Profile & KPI Import / Export Hub */}
+            <div
+              className="card"
+              style={{
+                marginBottom: 14,
+                padding: "14px 16px",
+                background: "linear-gradient(135deg, #f3faf2 0%, #ffffff 100%)",
+                borderColor: "#107c10",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 12,
+                }}
               >
-                + Create New Account
-              </button>
+                <div>
+                  <div
+                    className="card-title"
+                    style={{ color: "#107c10", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                  >
+                    <span>HR Excel (.xlsx) Complete Profile &amp; KPI Import / Export Center</span>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        background: "#107c10",
+                        color: "#ffffff",
+                        padding: "2px 8px",
+                        borderRadius: 4,
+                      }}
+                    >
+                      HR Exclusive
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                    Download the official multi-sheet Excel template, fill in complete Employee Profile details +
+                    Quantitative KPIs + KRAs + Competencies, and import to create or update accounts with one click.
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    style={{ borderColor: "#0078d4", color: "#0078d4", fontWeight: 700 }}
+                    onClick={handleHrDownloadExcelTemplate}
+                  >
+                    ⬇ Download Excel Template (.xlsx)
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    style={{ borderColor: "#107c10", color: "#107c10", fontWeight: 700 }}
+                    onClick={() => handleHrExportAllProfilesExcel(allUsers)}
+                  >
+                    ⬇ Export All Profiles &amp; KPIs ({allUsers.length})
+                  </button>
+
+                  <select
+                    value={hrExcelImportMode}
+                    onChange={(e) => setHrExcelImportMode(e.target.value as "merge" | "replace")}
+                    style={{ width: "auto", padding: "5px 8px", fontSize: 12 }}
+                    title="Choose how imported KPIs/KRAs should apply to existing profiles"
+                  >
+                    <option value="merge">Import Mode: Merge / Update KPIs</option>
+                    <option value="replace">Import Mode: Replace Existing KPIs</option>
+                  </select>
+
+                  <input
+                    ref={hrExcelFileInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    style={{ display: "none" }}
+                    onChange={handleHrImportExcelFile}
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    style={{
+                      width: "auto",
+                      marginTop: 0,
+                      background: "#107c10",
+                      borderColor: "#107c10",
+                    }}
+                    disabled={hrExcelImporting}
+                    onClick={() => hrExcelFileInputRef.current?.click()}
+                  >
+                    {hrExcelImporting ? "Importing Excel…" : "⬆ Import Profile / KPIs Excel (.xlsx)"}
+                  </button>
+                </div>
+              </div>
+
+              {hrExcelMsg && (
+                <div className={`alert alert-${hrExcelMsg.type}`} style={{ marginTop: 10, marginBottom: 0 }}>
+                  {hrExcelMsg.text}
+                </div>
+              )}
             </div>
 
             {/* PMS Governance & Quality Control Audit Strip */}
@@ -8351,16 +9442,41 @@ export default function App() {
               <div>
                 <div className="page-title">Create New Account</div>
                 <div className="page-sub">
-                  Register a new Employee, Line Manager, or HR account in the system
+                  Register a single account manually below, or bulk-create complete profiles with KPIs &amp; KRAs via Excel (.xlsx)
                 </div>
               </div>
-              <button
-                className="btn-secondary btn-sm"
-                onClick={() => setActiveTab("hr")}
-              >
-                View All Accounts ({allUsers.length}) →
-              </button>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  style={{ borderColor: "#0078d4", color: "#0078d4", fontWeight: 700 }}
+                  onClick={handleHrDownloadExcelTemplate}
+                >
+                  ⬇ Download Excel Template (.xlsx)
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  style={{ width: "auto", marginTop: 0, background: "#107c10", borderColor: "#107c10" }}
+                  disabled={hrExcelImporting}
+                  onClick={() => hrExcelFileInputRef.current?.click()}
+                >
+                  {hrExcelImporting ? "Importing Excel…" : "⬆ Import Complete Profile & KPIs (.xlsx)"}
+                </button>
+                <button
+                  className="btn-secondary btn-sm"
+                  onClick={() => setActiveTab("hr")}
+                >
+                  View All Accounts ({allUsers.length}) →
+                </button>
+              </div>
             </div>
+
+            {hrExcelMsg && (
+              <div className={`alert alert-${hrExcelMsg.type}`} style={{ marginBottom: 14 }}>
+                {hrExcelMsg.text}
+              </div>
+            )}
 
             <div className="card">
               <div className="card-header">
@@ -8661,11 +9777,15 @@ export default function App() {
               <div className="card-header">
                 <div className="card-title">Submit Daily Work Report</div>
               </div>
-              <div className="form-grid" style={{ maxWidth: 260, marginBottom: 16 }}>
-                <div className="form-field">
-                  <label>Work Date (Activity Date)</label>
+              <div className="form-grid" style={{ maxWidth: 420, marginBottom: 16 }}>
+                <div
+                  className="form-field"
+                  style={{ display: "flex", flexDirection: "row", alignItems: "center", gap: 10 }}
+                >
+                  <label style={{ marginBottom: 0, whiteSpace: "nowrap" }}>Work Date (Activity Date)</label>
                   <input
                     type="date"
+                    style={{ width: "auto" }}
                     value={worklogDate}
                     onChange={(e) => setWorklogDate(e.target.value)}
                   />

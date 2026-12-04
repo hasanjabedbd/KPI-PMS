@@ -292,7 +292,7 @@ export function computeSelfAssessmentStats(
   qual?: QualitativeAssessment,
   targetMonth?: string
 ): SelfAssessmentStats {
-  const mode: "competencies" | "direct" = qual?.mode === "direct" ? "direct" : "competencies";
+  const mode: "competencies" | "direct" = qual?.mode === "competencies" ? "competencies" : "direct";
   if (!qual || mode !== "competencies") {
     return { mode, selfRawPct: 0, ratedCount: 0, totalCount: 0 };
   }
@@ -394,7 +394,7 @@ export function computeAppraisalBreakdown(u: UserProfile, targetMonth?: string):
     totalScore,
     band: getPerformanceBand(totalScore),
     isQualEvaluated,
-    mode: activeQual?.mode || "competencies",
+    mode: activeQual?.mode || "direct",
     effectiveMonth: targetMonth || activeQual?.effectiveMonth || activeWorkReportEval?.effectiveMonth,
     totalKpiWeight,
     kpiMaxPoints,
