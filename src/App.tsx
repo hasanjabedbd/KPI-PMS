@@ -27,6 +27,7 @@ import { firebaseConfig, auth, db, FAKE_EMAIL_DOMAIN } from "./firebase";
 import {
   UserProfile,
   KpiItem,
+  ResolvedKpiItem,
   KraItem,
   CompetencyItem,
   QualitativeAssessment,
@@ -47,6 +48,11 @@ import {
   getLogDate,
   getWorkLogDisplayRows,
   getEmployeeWorkReportEval,
+  getEffectiveKpisForMonth,
+  getKpiAggregationMode,
+  doesDateBelongToKpiPeriod,
+  stripVirtualKpiFields,
+  reconcileKpisWithWorkLogs,
   computeAppraisalBreakdown,
   getPerformanceBand,
   filterKpisByEffectiveMonth,
@@ -122,7 +128,7 @@ function getInitials(name: string) {
 
 function barColorClass(pct: number) {
   if (pct >= 80) return "bar-green";
-  if (pct >= 50) return "bar-orange";
+  if (pct >= 50) return "bar-blue";
   return "bar-red";
 }
 
@@ -222,10 +228,17 @@ export default function App() {
         deadline: string;
         effectiveMonth: string;
         lowerIsBetter?: boolean;
+        autoCarryForward?: boolean;
+        aggregation?: "sum" | "average";
       }
     >
   >({});
+  const [empKpiError, setEmpKpiError] = useState<Record<string, string>>({});
   const [empKpiFilterMonth, setEmpKpiFilterMonth] = useState<Record<string, string>>({});
+  const [empDashMonth, setEmpDashMonth] = useState<string>(today().slice(0, 7));
+  const [mgrDashMonth, setMgrDashMonth] = useState<string>(today().slice(0, 7));
+  const [syncingWorkLogs, setSyncingWorkLogs] = useState<boolean>(false);
+  const [syncWorkLogMsg, setSyncWorkLogMsg] = useState<string>("");
 
   // Qualitative Assessment inputs per employee card
   const [empNewCompTitle, setEmpNewCompTitle] = useState<Record<string, string>>({});
@@ -298,6 +311,9 @@ export default function App() {
       if (!user) {
         setAuthUser(null);
         setCurrentProfile(null);
+        setAllUsers([]);
+        setTeamUsers([]);
+        setMonthLogs([]);
         setAuthLoading(false);
         return;
       }
@@ -310,6 +326,21 @@ export default function App() {
           return;
         }
         const profileData = { ...(snap.data() as UserProfile), _uid: user.uid };
+        if (profileData.role === "employee" && (profileData.kpis || []).length > 0) {
+          try {
+            const empLogs = await fetchAllLogsForEmployee(profileData);
+            const reconciled = reconcileKpisWithWorkLogs(profileData.kpis, empLogs);
+            if (reconciled.changed) {
+              await updateDoc(doc(db, "users", user.uid), {
+                kpis: reconciled.kpis,
+                lastUpdate: today(),
+              });
+              profileData.kpis = reconciled.kpis;
+            }
+          } catch (syncErr) {
+            console.error("Auto worklog-to-KPI sync skipped:", syncErr);
+          }
+        }
         setAuthUser(user);
         setCurrentProfile(profileData);
         await fetchSystemSettings(profileData.role);
@@ -323,17 +354,19 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Load role data when profile changes
+  // Load role data when authenticated profile is ready
   useEffect(() => {
-    if (!currentProfile) return;
+    if (!currentProfile || !authUser || !auth.currentUser || auth.currentUser.uid !== currentProfile._uid) {
+      return;
+    }
     if (currentProfile.role === "hr") {
-      fetchAllUsers();
+      fetchAllUsers("hr");
     } else if (currentProfile.role === "manager") {
       fetchTeamUsers(currentProfile.userId);
-    } else if (currentProfile.role === "employee" && authUser) {
+    } else if (currentProfile.role === "employee") {
       fetchWorkLogHistory(authUser.uid, historyMonth);
     }
-  }, [currentProfile]);
+  }, [currentProfile?._uid, currentProfile?.role, authUser?.uid]);
 
   useEffect(() => {
     if (currentProfile?.role === "employee" && authUser) {
@@ -372,27 +405,67 @@ export default function App() {
     }
   }
 
-  async function fetchAllUsers() {
-    try {
+  async function fetchAllUsers(roleOverride?: string) {
+    const activeUser = auth.currentUser;
+    const effectiveRole = roleOverride || currentProfile?.role;
+    if (!activeUser || effectiveRole !== "hr") return;
+
+    const loadSnapshot = async () => {
       const snap = await getDocs(collection(db, "users"));
       const list: UserProfile[] = [];
       snap.forEach((d) => list.push({ ...(d.data() as UserProfile), _uid: d.id }));
       setAllUsers(list);
-    } catch (e) {
-      console.error("Failed to fetch users:", e);
+    };
+
+    try {
+      await loadSnapshot();
+    } catch (e: any) {
+      // Ignore harmless race condition if the user signed out mid-request
+      if (!auth.currentUser) return;
+      if (e?.code === "permission-denied") {
+        try {
+          await auth.currentUser.getIdToken(true);
+          await loadSnapshot();
+          return;
+        } catch (retryErr: any) {
+          if (!auth.currentUser) return;
+          console.warn("Unable to list users collection (check Firestore rules for HR role):", retryErr?.message || retryErr);
+          return;
+        }
+      }
+      console.warn("Failed to fetch users:", e?.message || e);
     }
   }
 
   async function fetchTeamUsers(managerUserId: string) {
-    try {
+    const activeUser = auth.currentUser;
+    if (!activeUser || !managerUserId) return;
+
+    const loadTeam = async () => {
       const snap = await getDocs(
         query(collection(db, "users"), where("role", "==", "employee"), where("managerUserId", "==", managerUserId))
       );
       const list: UserProfile[] = [];
       snap.forEach((d) => list.push({ ...(d.data() as UserProfile), _uid: d.id }));
       setTeamUsers(list);
-    } catch (e) {
-      console.error("Failed to fetch team users:", e);
+    };
+
+    try {
+      await loadTeam();
+    } catch (e: any) {
+      if (!auth.currentUser) return;
+      if (e?.code === "permission-denied") {
+        try {
+          await auth.currentUser.getIdToken(true);
+          await loadTeam();
+          return;
+        } catch (retryErr: any) {
+          if (!auth.currentUser) return;
+          console.warn("Unable to list team users:", retryErr?.message || retryErr);
+          return;
+        }
+      }
+      console.warn("Failed to fetch team users:", e?.message || e);
     }
   }
 
@@ -753,7 +826,7 @@ export default function App() {
       setNewEmpCode("");
       setNewTitle("");
       setNewPurpose("");
-      await fetchAllUsers();
+      if (currentProfile?.role === "hr") await fetchAllUsers("hr");
     } catch (err: any) {
       setCreateMsg({ type: "danger", text: `Error: ${err.message}` });
       await deleteApp(secondaryApp);
@@ -1698,7 +1771,7 @@ export default function App() {
       }
 
       await deleteApp(workerApp);
-      await fetchAllUsers();
+      if (currentProfile?.role === "hr") await fetchAllUsers("hr");
 
       setHrExcelMsg({
         type: "success",
@@ -1751,7 +1824,7 @@ export default function App() {
     await deleteDoc(doc(db, "users", uid));
     setConfirmDeleteUid(null);
     setExpandedEmpUid(null);
-    await fetchAllUsers();
+    if (currentProfile?.role === "hr") await fetchAllUsers("hr");
   }
 
   async function updateEmployeeKras(u: UserProfile, nextKras: KraItem[]) {
@@ -1802,10 +1875,45 @@ export default function App() {
     await updateEmployeeKras(u, nextKras);
   }
 
+  function buildMaterializedKpisForMonth(
+    u: UserProfile,
+    targetMonth?: string
+  ): { nextKpis: KpiItem[]; materialized: boolean; resolvedForMonth: ResolvedKpiItem[] } {
+    const baseKpis = [...(u.kpis || [])];
+    if (!targetMonth || targetMonth === "ALL" || targetMonth === "all") {
+      return { nextKpis: baseKpis, materialized: false, resolvedForMonth: baseKpis };
+    }
+    const resolvedForMonth = getEffectiveKpisForMonth(baseKpis, targetMonth);
+    const virtualOnes = resolvedForMonth.filter((k) => k._isCarriedForward);
+    if (virtualOnes.length === 0) {
+      return { nextKpis: baseKpis, materialized: false, resolvedForMonth };
+    }
+    const existingIds = new Set(baseKpis.map((k) => k.id));
+    const toAppend = virtualOnes
+      .filter((k) => !existingIds.has(k.id))
+      .map((k) => stripVirtualKpiFields(k));
+    return {
+      nextKpis: [...baseKpis, ...toAppend],
+      materialized: toAppend.length > 0,
+      resolvedForMonth,
+    };
+  }
+
+  async function handleConfirmCarryForwardForMonth(u: UserProfile, targetMonth: string) {
+    if (!u._uid || !targetMonth || targetMonth === "ALL") return;
+    const { nextKpis, materialized } = buildMaterializedKpisForMonth(u, targetMonth);
+    if (!materialized) return;
+    await updateDoc(doc(db, "users", u._uid), { kpis: nextKpis, lastUpdate: today() });
+    if (currentProfile?.role === "hr") await fetchAllUsers();
+    if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
+  }
+
   async function handleAddKpiToEmployee(u: UserProfile) {
     if (!u._uid) return;
-    const defaultMonth = today().slice(0, 7);
-    const draft = empKpiInputs[u._uid] || {
+    const uid = u._uid;
+    const selectedFilter = empKpiFilterMonth[uid] || today().slice(0, 7);
+    const defaultMonth = selectedFilter !== "ALL" ? selectedFilter : today().slice(0, 7);
+    const draft = empKpiInputs[uid] || {
       title: "",
       target: "",
       unit: systemSettings.kpiUnits[0] || "%",
@@ -1813,13 +1921,46 @@ export default function App() {
       weight: "",
       deadline: "",
       effectiveMonth: defaultMonth,
+      autoCarryForward: true,
+      aggregation: "sum" as const,
     };
     const title = draft.title.trim();
     const target = Number(draft.target);
     const weight = Number(draft.weight);
     const deadlineVal = (draft.deadline || "").trim();
     const effectiveMonthVal = (draft.effectiveMonth || defaultMonth).trim();
-    if (!title || !target || !weight) return;
+
+    if (!title) {
+      setEmpKpiError((prev) => ({ ...prev, [uid]: "Please enter a KPI Title." }));
+      return;
+    }
+    if (!Number.isFinite(target) || target <= 0) {
+      setEmpKpiError((prev) => ({ ...prev, [uid]: "Target must be greater than 0." }));
+      return;
+    }
+    if (!Number.isFinite(weight) || weight <= 0) {
+      setEmpKpiError((prev) => ({ ...prev, [uid]: "KPI Weight must be greater than 0." }));
+      return;
+    }
+
+    const existingForMonth = getEffectiveKpisForMonth(u.kpis, effectiveMonthVal);
+    const currentMonthWeight = Number(
+      existingForMonth.reduce((s, k) => s + (Number(k.weight) || 0), 0).toFixed(1)
+    );
+    if (currentMonthWeight + weight > 80.01) {
+      const remaining = Math.max(0, Number((80 - currentMonthWeight).toFixed(1)));
+      setEmpKpiError((prev) => ({
+        ...prev,
+        [uid]: `Segment A KPI weight for ${effectiveMonthVal} cannot exceed 80% (Currently assigned: ${currentMonthWeight}%, Remaining allowed: ${remaining}%).`,
+      }));
+      return;
+    }
+
+    setEmpKpiError((prev) => {
+      const next = { ...prev };
+      delete next[uid];
+      return next;
+    });
 
     const newKpi: KpiItem = {
       id: "k" + Math.random().toString(36).slice(2, 8),
@@ -1831,6 +1972,8 @@ export default function App() {
       weight,
       effectiveMonth: effectiveMonthVal,
       lowerIsBetter: Boolean(draft.lowerIsBetter),
+      autoCarryForward: draft.autoCarryForward !== false,
+      aggregation: draft.aggregation || "sum",
       ...(deadlineVal ? { deadline: deadlineVal } : {}),
     };
 
@@ -1847,16 +1990,27 @@ export default function App() {
         deadline: "",
         effectiveMonth: effectiveMonthVal,
         lowerIsBetter: false,
+        autoCarryForward: true,
+        aggregation: "sum",
       },
     }));
-    if (currentProfile?.role === "hr") await fetchAllUsers();
+    if (currentProfile?.role === "hr") await fetchAllUsers("hr");
     if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
   }
 
-  async function handleUpdateEmployeeKpiDeadline(u: UserProfile, kpiId: string, nextDeadline: string) {
+  async function handleUpdateEmployeeKpiDeadline(
+    u: UserProfile,
+    kpiId: string,
+    nextDeadline: string,
+    activeMonth?: string
+  ) {
     if (!u._uid) return;
     const trimmed = nextDeadline.trim();
-    const nextKpis = (u.kpis || []).map((k) => {
+    const existsDirectly = (u.kpis || []).some((k) => k.id === kpiId);
+    const baseKpis = existsDirectly
+      ? [...(u.kpis || [])]
+      : buildMaterializedKpisForMonth(u, activeMonth).nextKpis;
+    const nextKpis = baseKpis.map((k) => {
       if (k.id !== kpiId) return k;
       const updated = { ...k };
       if (trimmed) {
@@ -1871,10 +2025,19 @@ export default function App() {
     if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
   }
 
-  async function handleUpdateEmployeeKpiEffectiveMonth(u: UserProfile, kpiId: string, nextMonth: string) {
+  async function handleUpdateEmployeeKpiEffectiveMonth(
+    u: UserProfile,
+    kpiId: string,
+    nextMonth: string,
+    activeMonth?: string
+  ) {
     if (!u._uid) return;
     const trimmed = nextMonth.trim();
-    const nextKpis = (u.kpis || []).map((k) => {
+    const existsDirectly = (u.kpis || []).some((k) => k.id === kpiId);
+    const baseKpis = existsDirectly
+      ? [...(u.kpis || [])]
+      : buildMaterializedKpisForMonth(u, activeMonth).nextKpis;
+    const nextKpis = baseKpis.map((k) => {
       if (k.id !== kpiId) return k;
       return { ...k, effectiveMonth: trimmed || today().slice(0, 7) };
     });
@@ -1883,18 +2046,50 @@ export default function App() {
     if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
   }
 
-  async function handleUpdateEmployeeKpiFields(u: UserProfile, kpiId: string, patch: Partial<KpiItem>) {
+  async function handleUpdateEmployeeKpiFields(
+    u: UserProfile,
+    kpiId: string,
+    patch: Partial<KpiItem>,
+    activeMonth?: string
+  ) {
     if (!u._uid) return;
-    const nextKpis = (u.kpis || []).map((k) => (k.id === kpiId ? { ...k, ...patch } : k));
+    const existsDirectly = (u.kpis || []).some((k) => k.id === kpiId);
+    const baseKpis = existsDirectly
+      ? [...(u.kpis || [])]
+      : buildMaterializedKpisForMonth(u, activeMonth).nextKpis;
+    const nextKpis = baseKpis.map((k) => (k.id === kpiId ? { ...k, ...patch } : k));
     await updateDoc(doc(db, "users", u._uid), { kpis: nextKpis, lastUpdate: today() });
     if (currentProfile?.role === "hr") await fetchAllUsers();
     if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
   }
 
-  async function handleRemoveKpiFromEmployee(u: UserProfile, kpiId: string) {
+  async function handleRemoveKpiFromEmployee(
+    u: UserProfile,
+    kpiId: string,
+    activeMonth?: string
+  ) {
     if (!u._uid) return;
-    const nextKpis = (u.kpis || []).filter((k) => k.id !== kpiId);
-    await updateDoc(doc(db, "users", u._uid), { kpis: nextKpis });
+    const existsDirectly = (u.kpis || []).some((k) => k.id === kpiId);
+    let nextKpis: KpiItem[];
+    if (existsDirectly) {
+      nextKpis = (u.kpis || []).filter((k) => k.id !== kpiId);
+    } else {
+      // Removing a virtual carried-forward KPI disables autoCarryForward on its latest source KPI without deleting historical months
+      const resolved = getEffectiveKpisForMonth(u.kpis, activeMonth);
+      const targetVirtual = resolved.find((k) => k.id === kpiId);
+      const rootId = targetVirtual?.sourceKpiId;
+      const normTitle = (targetVirtual?.title || "").trim().toLowerCase();
+      nextKpis = (u.kpis || []).map((k) => {
+        const matchesLineage =
+          (rootId && (k.id === rootId || k.sourceKpiId === rootId)) ||
+          (normTitle && (k.title || "").trim().toLowerCase() === normTitle);
+        if (matchesLineage && (!activeMonth || !k.effectiveMonth || k.effectiveMonth < activeMonth)) {
+          return { ...k, autoCarryForward: false };
+        }
+        return k;
+      });
+    }
+    await updateDoc(doc(db, "users", u._uid), { kpis: nextKpis, lastUpdate: today() });
     if (currentProfile?.role === "hr") await fetchAllUsers();
     if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
   }
@@ -1902,31 +2097,56 @@ export default function App() {
   // Qualitative Assessment Helpers & Handlers
   function getEmployeeQualitative(u: UserProfile, targetMonth?: string): QualitativeAssessment {
     const isSpecificMonth = Boolean(targetMonth && targetMonth !== "ALL" && targetMonth !== "all");
-    const existing =
-      isSpecificMonth && targetMonth && u.qualitativeByMonth?.[targetMonth]
-        ? u.qualitativeByMonth[targetMonth]
-        : u.qualitative;
+    const monthMatch = isSpecificMonth && targetMonth ? u.qualitativeByMonth?.[targetMonth] : undefined;
+    const rootMatchesMonth =
+      !isSpecificMonth ||
+      !u.qualitative?.effectiveMonth ||
+      u.qualitative.effectiveMonth === targetMonth;
+    const existing = monthMatch || (rootMatchesMonth ? u.qualitative : undefined);
     const defaultMonth =
       (isSpecificMonth ? targetMonth : undefined) ||
       existing?.effectiveMonth ||
       today().slice(0, 7);
+
+    // For a brand-new unevaluated month, return a clean fresh slate (never leak previous month's scores/notes/status)
+    if (!existing) {
+      return {
+        quantWeight: 80,
+        qualWeight: 20,
+        mode: u.qualitative?.mode || "direct",
+        directScorePct: 0,
+        competencies: [],
+        strengths: "",
+        improvements: "",
+        evaluatedBy: "",
+        evaluatedAt: "",
+        effectiveMonth: defaultMonth,
+        workflowStatus: "draft",
+        recommendation: "Pending Decision",
+        selfAppraisalNote: "",
+        selfSubmittedAt: "",
+        employeeAcknowledged: false,
+        acknowledgedAt: "",
+      };
+    }
+
     return {
       quantWeight: 80,
       qualWeight: 20,
-      mode: existing?.mode || "direct",
-      directScorePct: existing?.directScorePct ?? 0,
-      competencies: existing?.competencies || [],
-      strengths: existing?.strengths || "",
-      improvements: existing?.improvements || "",
-      evaluatedBy: existing?.evaluatedBy || "",
-      evaluatedAt: existing?.evaluatedAt || "",
+      mode: existing.mode || "direct",
+      directScorePct: existing.directScorePct ?? 0,
+      competencies: existing.competencies || [],
+      strengths: existing.strengths || "",
+      improvements: existing.improvements || "",
+      evaluatedBy: existing.evaluatedBy || "",
+      evaluatedAt: existing.evaluatedAt || "",
       effectiveMonth: defaultMonth,
-      workflowStatus: existing?.workflowStatus || "draft",
-      recommendation: existing?.recommendation || "Pending Decision",
-      selfAppraisalNote: existing?.selfAppraisalNote || "",
-      selfSubmittedAt: existing?.selfSubmittedAt || "",
-      employeeAcknowledged: Boolean(existing?.employeeAcknowledged),
-      acknowledgedAt: existing?.acknowledgedAt || "",
+      workflowStatus: existing.workflowStatus || "draft",
+      recommendation: existing.recommendation || "Pending Decision",
+      selfAppraisalNote: existing.selfAppraisalNote || "",
+      selfSubmittedAt: existing.selfSubmittedAt || "",
+      employeeAcknowledged: Boolean(existing.employeeAcknowledged),
+      acknowledgedAt: existing.acknowledgedAt || "",
     };
   }
 
@@ -2026,7 +2246,7 @@ export default function App() {
   ) {
     if (!currentProfile || !authUser) return;
     const uid = currentProfile._uid || currentProfile.userId;
-    const filterM = targetMonth || empKpiFilterMonth[uid] || "ALL";
+    const filterM = targetMonth || empKpiFilterMonth[uid] || today().slice(0, 7);
     const qual = getEmployeeQualitative(currentProfile, filterM);
     const targetComp = qual.competencies.find((c) => c.id === compId);
     const effMonth = (
@@ -2100,7 +2320,7 @@ export default function App() {
 
   async function handleLoadStandardCompetencies(u: UserProfile) {
     const uid = u._uid || u.userId;
-    const selectedFilterMonth = empKpiFilterMonth[uid] || "ALL";
+    const selectedFilterMonth = empKpiFilterMonth[uid] || today().slice(0, 7);
     const qual = getEmployeeQualitative(u, selectedFilterMonth);
     const effMonth = (
       empNewCompMonth[uid] ||
@@ -2135,7 +2355,7 @@ export default function App() {
     const uid = u._uid;
     const title = (empNewCompTitle[uid] || "").trim();
     if (!title) return;
-    const selectedFilterMonth = empKpiFilterMonth[uid] || "ALL";
+    const selectedFilterMonth = empKpiFilterMonth[uid] || today().slice(0, 7);
     const qual = getEmployeeQualitative(u, selectedFilterMonth);
     const effMonth = (
       empNewCompMonth[uid] ||
@@ -2163,7 +2383,7 @@ export default function App() {
 
   async function handleUpdateCompetencyEffectiveMonth(u: UserProfile, compId: string, nextMonth: string) {
     const uid = u._uid || u.userId;
-    const selectedFilterMonth = empKpiFilterMonth[uid] || "ALL";
+    const selectedFilterMonth = empKpiFilterMonth[uid] || today().slice(0, 7);
     const qual = getEmployeeQualitative(u, selectedFilterMonth);
     const trimmed = nextMonth.trim() || today().slice(0, 7);
     const nextComps = qual.competencies.map((c) =>
@@ -2178,7 +2398,7 @@ export default function App() {
 
   async function handleRateCompetency(u: UserProfile, compId: string, rating: number) {
     const uid = u._uid || u.userId;
-    const selectedFilterMonth = empKpiFilterMonth[uid] || "ALL";
+    const selectedFilterMonth = empKpiFilterMonth[uid] || today().slice(0, 7);
     const qual = getEmployeeQualitative(u, selectedFilterMonth);
     const nextComps = qual.competencies.map((c) => (c.id === compId ? { ...c, rating } : c));
     await saveEmployeeQualitative(u, {
@@ -2190,7 +2410,7 @@ export default function App() {
 
   async function handleRemoveCompetency(u: UserProfile, compId: string) {
     const uid = u._uid || u.userId;
-    const selectedFilterMonth = empKpiFilterMonth[uid] || "ALL";
+    const selectedFilterMonth = empKpiFilterMonth[uid] || today().slice(0, 7);
     const qual = getEmployeeQualitative(u, selectedFilterMonth);
     const nextComps = qual.competencies.filter((c) => c.id !== compId);
     await saveEmployeeQualitative(u, {
@@ -2281,7 +2501,9 @@ export default function App() {
           return copy;
         });
       }, 3500);
-      await fetchAllUsers();
+      if (currentProfile.role === "hr") {
+        await fetchAllUsers("hr");
+      }
       if (currentProfile.role === "manager") {
         await fetchTeamUsers(currentProfile.userId);
       }
@@ -2342,7 +2564,9 @@ export default function App() {
           text: `Cleared Work Report Mark for ${targetMonth}.`,
         },
       }));
-      await fetchAllUsers();
+      if (currentProfile.role === "hr") {
+        await fetchAllUsers("hr");
+      }
       if (currentProfile.role === "manager") {
         await fetchTeamUsers(currentProfile.userId);
       }
@@ -2357,10 +2581,17 @@ export default function App() {
     }
   }
 
-  // Handlers: Daily Work Log (with safe same-day entry merge so earlier entries on the same date are preserved)
+  // Handlers: Daily Work Log (month-scoped KPI auto carry-forward + smart % average vs sum sync)
   async function handleSubmitDailyWorkLog() {
     if (!currentProfile || !authUser) return;
     const date = worklogDate || today();
+    if (date > today()) {
+      setWorklogMsg({
+        type: "danger",
+        text: `Future Work Date (${date}) cannot be logged. Please select today (${today()}) or an earlier date.`,
+      });
+      return;
+    }
     const targetMonth = date.slice(0, 7);
     if (isMonthFinalized(currentProfile, targetMonth)) {
       setWorklogMsg({
@@ -2369,12 +2600,26 @@ export default function App() {
       });
       return;
     }
-    const kpis = currentProfile.kpis || [];
+
+    const { nextKpis: materializedAllKpis, materialized, resolvedForMonth } =
+      buildMaterializedKpisForMonth(currentProfile, targetMonth);
+    const activeKpis = resolvedForMonth;
+    const kpiById = new Map<string, KpiItem>();
+    materializedAllKpis.forEach((k) => kpiById.set(k.id, k));
+
     const newInputs: WorkLogEntry[] = [];
     const otherTasksInput = worklogOtherTasks.trim();
 
-    kpis.forEach((k) => {
-      const qty = Number(worklogQty[k.id]) || 0;
+    for (const k of activeKpis) {
+      const rawStr = (worklogQty[k.id] || "").trim();
+      const qty = rawStr === "" ? 0 : Number(rawStr);
+      if (Number.isNaN(qty) || qty < 0) {
+        setWorklogMsg({
+          type: "danger",
+          text: `Quantity / Achievement for "${k.title}" cannot be negative.`,
+        });
+        return;
+      }
       const notes = (worklogNotes[k.id] || "").trim();
       if (qty > 0 || notes.length > 0) {
         newInputs.push({
@@ -2385,7 +2630,7 @@ export default function App() {
           notes,
         });
       }
-    });
+    }
 
     if (newInputs.length === 0 && !otherTasksInput) {
       setWorklogMsg({
@@ -2404,15 +2649,23 @@ export default function App() {
       const existingEntries: WorkLogEntry[] = existingData?.entries || [];
       const existingOtherTasks = (existingData?.otherTasks || "").trim();
 
-      // Merge entries by kpiId so logging multiple times on the same date accumulates or updates cleanly
+      // Merge entries by kpiId (for "%" / average KPIs on same day, keep latest daily % instead of summing over 100%)
       const mergedMap = new Map<string, WorkLogEntry>();
       existingEntries.forEach((e) => mergedMap.set(e.kpiId, { ...e }));
       newInputs.forEach((inp) => {
         const prev = mergedMap.get(inp.kpiId);
+        const kpiMeta = kpiById.get(inp.kpiId);
+        const isAvgMode = kpiMeta
+          ? getKpiAggregationMode(kpiMeta) === "average"
+          : (inp.unit || "").trim() === "%";
         if (prev) {
           mergedMap.set(inp.kpiId, {
             ...prev,
-            quantity: Number(prev.quantity || 0) + Number(inp.quantity || 0),
+            quantity: isAvgMode
+              ? Number(inp.quantity || 0) > 0
+                ? Number(inp.quantity)
+                : Number(prev.quantity || 0)
+              : Number(prev.quantity || 0) + Number(inp.quantity || 0),
             notes: prev.notes && inp.notes ? `${prev.notes} | ${inp.notes}` : inp.notes || prev.notes,
           });
         } else {
@@ -2426,18 +2679,6 @@ export default function App() {
           : otherTasksInput || existingOtherTasks;
 
       const finalEntries = Array.from(mergedMap.values());
-      let updatedAnyKpi = false;
-      const updatedKpis = kpis.map((k) => {
-        const addedQty = Number(worklogQty[k.id]) || 0;
-        if (addedQty > 0) {
-          updatedAnyKpi = true;
-          return {
-            ...k,
-            current: Number((Number(k.current || 0) + addedQty).toFixed(2)),
-          };
-        }
-        return k;
-      });
 
       await setDoc(doc(db, "worklogs", logDocId), {
         userId: currentProfile.userId,
@@ -2451,6 +2692,13 @@ export default function App() {
         submittedAt: new Date().toISOString(),
       });
 
+      // Reconcile all period-scoped KPIs cleanly from Firestore worklogs (fixes cross-month spillover & syncs sum/avg)
+      const touchedKpiIds = new Set<string>(newInputs.map((i) => i.kpiId));
+      const empAllLogs = await fetchAllLogsForEmployee({ ...currentProfile, _uid: authUser.uid });
+      const reconciled = reconcileKpisWithWorkLogs(materializedAllKpis, empAllLogs, touchedKpiIds);
+      const updatedAnyKpi = (materialized && newInputs.length > 0) || reconciled.changed;
+      const updatedKpis = reconciled.kpis;
+
       if (updatedAnyKpi) {
         await updateDoc(doc(db, "users", authUser.uid), { kpis: updatedKpis, lastUpdate: today() });
         setCurrentProfile({ ...currentProfile, kpis: updatedKpis });
@@ -2459,13 +2707,16 @@ export default function App() {
       setWorklogMsg({
         type: "success",
         text: updatedAnyKpi
-          ? `Work report for ${date} (logged on ${systemLogDate}) submitted and KPI progress synchronized!`
+          ? `Work report for ${date} (logged on ${systemLogDate}) submitted and ${targetMonth} KPI progress synchronized!`
           : `Daily work report for ${date} (logged on ${systemLogDate}) submitted successfully!`,
       });
       setWorklogQty({});
       setWorklogNotes({});
       setWorklogOtherTasks("");
-      await fetchWorkLogHistory(authUser.uid, historyMonth);
+      if (historyMonth !== targetMonth) {
+        setHistoryMonth(targetMonth);
+      }
+      await fetchWorkLogHistory(authUser.uid, targetMonth);
     } catch (err: any) {
       setWorklogMsg({ type: "danger", text: `Failed to submit: ${err.message}` });
     }
@@ -2508,6 +2759,65 @@ export default function App() {
     return Array.from(byDate.values()).sort((a, b) => b.date.localeCompare(a.date));
   }
 
+  async function handleSyncEmployeeKpisFromWorkLogs(emp: UserProfile) {
+    if (!emp._uid) return;
+    setSyncingWorkLogs(true);
+    try {
+      const logs = await fetchAllLogsForEmployee(emp);
+      const reconciled = reconcileKpisWithWorkLogs(emp.kpis, logs);
+      if (reconciled.changed) {
+        await updateDoc(doc(db, "users", emp._uid), {
+          kpis: reconciled.kpis,
+          lastUpdate: today(),
+        });
+        if (currentProfile?.role === "hr") await fetchAllUsers();
+        if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
+        if (currentProfile?.role === "employee" && authUser?.uid === emp._uid) {
+          setCurrentProfile({ ...emp, kpis: reconciled.kpis });
+        }
+        setSyncWorkLogMsg(`Synced work logs to period KPIs for ${emp.name}.`);
+      } else {
+        setSyncWorkLogMsg(`${emp.name}'s KPIs are already up to date with work logs.`);
+      }
+      setTimeout(() => setSyncWorkLogMsg(""), 4000);
+    } finally {
+      setSyncingWorkLogs(false);
+    }
+  }
+
+  async function handleSyncAllEmployeesKpisFromWorkLogs(targetList: UserProfile[]) {
+    if (syncingWorkLogs) return;
+    setSyncingWorkLogs(true);
+    setSyncWorkLogMsg("Syncing work logs to period KPIs…");
+    let updatedCount = 0;
+    try {
+      for (const emp of targetList) {
+        if (!emp._uid || !emp.kpis || emp.kpis.length === 0) continue;
+        const logs = await fetchAllLogsForEmployee(emp);
+        const reconciled = reconcileKpisWithWorkLogs(emp.kpis, logs);
+        if (reconciled.changed) {
+          await updateDoc(doc(db, "users", emp._uid), {
+            kpis: reconciled.kpis,
+            lastUpdate: today(),
+          });
+          updatedCount++;
+        }
+      }
+      if (currentProfile?.role === "hr") await fetchAllUsers();
+      if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
+      setSyncWorkLogMsg(
+        updatedCount > 0
+          ? `Synced work logs to period KPIs for ${updatedCount} employee${updatedCount === 1 ? "" : "s"}.`
+          : "All employees' KPIs are already synced with their work logs."
+      );
+      setTimeout(() => setSyncWorkLogMsg(""), 5000);
+    } catch (err: any) {
+      setSyncWorkLogMsg(`Sync failed: ${err.message || "Unknown error"}`);
+    } finally {
+      setSyncingWorkLogs(false);
+    }
+  }
+
   async function openEmployeePerformanceDetails(emp: UserProfile) {
     const uid = emp._uid || emp.userId;
     setDetailEmpUid(uid);
@@ -2520,6 +2830,17 @@ export default function App() {
     try {
       const logs = await fetchAllLogsForEmployee(emp);
       setDetailAllLogs(logs);
+      if (emp._uid && (emp.kpis || []).length > 0) {
+        const reconciled = reconcileKpisWithWorkLogs(emp.kpis, logs);
+        if (reconciled.changed) {
+          await updateDoc(doc(db, "users", emp._uid), {
+            kpis: reconciled.kpis,
+            lastUpdate: today(),
+          });
+          if (currentProfile?.role === "hr") await fetchAllUsers();
+          if (currentProfile?.role === "manager") await fetchTeamUsers(currentProfile.userId);
+        }
+      }
     } finally {
       setLoadingDetailLogs(false);
     }
@@ -2530,7 +2851,8 @@ export default function App() {
     setHrEditLogDate(log.date);
     setHrEditLogEntries((log.entries || []).map((e) => ({ ...e })));
     setHrEditLogOtherTasks(log.otherTasks || "");
-    const firstAvailableKpi = (emp.kpis || [])[0]?.id || "";
+    const monthKpis = getEffectiveKpisForMonth(emp.kpis || [], (log.date || today()).slice(0, 7));
+    const firstAvailableKpi = monthKpis[0]?.id || (emp.kpis || [])[0]?.id || "";
     setHrAddEntryKpiId(firstAvailableKpi);
     setHrConfirmDeleteLogDate(null);
     setHrWorkLogActionMsg(null);
@@ -2541,23 +2863,26 @@ export default function App() {
     deltaByKpiId: Map<string, number>
   ) {
     if (!emp._uid || deltaByKpiId.size === 0) return;
-    const currentKpis = emp.kpis || [];
-    let changed = false;
-    const nextKpis = currentKpis.map((k) => {
-      const delta = deltaByKpiId.get(k.id) || 0;
-      if (Math.abs(delta) > 0.0001) {
-        changed = true;
-        const nextCurrent = Math.max(0, Number((Number(k.current || 0) + delta).toFixed(2)));
-        return { ...k, current: nextCurrent };
+    const allLogs = await fetchAllLogsForEmployee(emp);
+    const affectedIds = new Set<string>(Array.from(deltaByKpiId.keys()));
+    // Also include any carried-forward child KPIs whose sourceKpiId was affected
+    (emp.kpis || []).forEach((k) => {
+      if (k.sourceKpiId && affectedIds.has(k.sourceKpiId)) {
+        affectedIds.add(k.id);
       }
-      return k;
     });
-    if (changed) {
+    const reconciled = reconcileKpisWithWorkLogs(emp.kpis, allLogs, affectedIds);
+    if (reconciled.changed) {
       await updateDoc(doc(db, "users", emp._uid), {
-        kpis: nextKpis,
+        kpis: reconciled.kpis,
         lastUpdate: today(),
       });
-      await fetchAllUsers();
+      if (currentProfile?.role === "hr") {
+        await fetchAllUsers("hr");
+      }
+      if (currentProfile?.role === "manager") {
+        await fetchTeamUsers(currentProfile.userId);
+      }
     }
   }
 
@@ -2708,16 +3033,6 @@ export default function App() {
       const empUid = emp._uid || log.userUid;
       const targetDocId = log._docId || `${empUid}_${log.date}`;
 
-      if (!isOtherRow && typeof rowIdxInEntries === "number") {
-        const removedEntry = (log.entries || [])[rowIdxInEntries];
-        if (removedEntry && Number(removedEntry.quantity) > 0) {
-          const deltaMap = new Map<string, number>([
-            [removedEntry.kpiId, -Number(removedEntry.quantity)],
-          ]);
-          await applyKpiQuantityDeltasForEmployee(emp, deltaMap);
-        }
-      }
-
       await setDoc(doc(db, "worklogs", targetDocId), {
         userId: emp.userId,
         userUid: empUid,
@@ -2729,6 +3044,16 @@ export default function App() {
         otherTasks: nextOther,
         submittedAt: log.submittedAt || new Date().toISOString(),
       });
+
+      if (!isOtherRow && typeof rowIdxInEntries === "number") {
+        const removedEntry = (log.entries || [])[rowIdxInEntries];
+        if (removedEntry && Number(removedEntry.quantity) > 0) {
+          const deltaMap = new Map<string, number>([
+            [removedEntry.kpiId, -Number(removedEntry.quantity)],
+          ]);
+          await applyKpiQuantityDeltasForEmployee(emp, deltaMap);
+        }
+      }
 
       const refreshedLogs = await fetchAllLogsForEmployee(emp);
       setDetailAllLogs(refreshedLogs);
@@ -4147,12 +4472,13 @@ export default function App() {
   function renderCompositeScoreStrip(u: UserProfile) {
     const isEmployeeViewer = currentProfile?.role === "employee";
     const uid = u._uid || u.userId;
-    const selectedMonth = empKpiFilterMonth[uid] || "ALL";
+    const currentMonthKey = today().slice(0, 7);
+    const selectedMonth = empKpiFilterMonth[uid] || currentMonthKey;
     const br = computeAppraisalBreakdown(u, selectedMonth);
     const qual = getEmployeeQualitative(u, selectedMonth);
     const selfStats = computeSelfAssessmentStats(qual, selectedMonth);
     const wfInfo = APPRAISAL_WORKFLOW_LABELS[qual.workflowStatus || "draft"] || APPRAISAL_WORKFLOW_LABELS.draft;
-    const activeLockMonth = selectedMonth === "ALL" ? qual.effectiveMonth || today().slice(0, 7) : selectedMonth;
+    const activeLockMonth = selectedMonth === "ALL" ? qual.effectiveMonth || currentMonthKey : selectedMonth;
     const monthLocked = isMonthFinalized(u, activeLockMonth);
     const reportYear = (activeLockMonth || selectedYearForReport || today().slice(0, 4)).slice(0, 4);
     const yearlySummary = computeYearlyAppraisalSummary(u, reportYear);
@@ -4256,8 +4582,29 @@ export default function App() {
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-              Filter by Effective Month:
+              Period:
             </span>
+            <input
+              type="month"
+              value={selectedMonth === "ALL" ? currentMonthKey : selectedMonth}
+              onChange={(e) =>
+                setEmpKpiFilterMonth((prev) => ({
+                  ...prev,
+                  [uid]: e.target.value || currentMonthKey,
+                }))
+              }
+              style={{ width: "auto", padding: "3px 8px", fontSize: 12 }}
+            />
+            {selectedMonth !== currentMonthKey && (
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                onClick={() => setEmpKpiFilterMonth((prev) => ({ ...prev, [uid]: currentMonthKey }))}
+              >
+                Current Month
+              </button>
+            )}
             <button
               type="button"
               className={selectedMonth === "ALL" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
@@ -4266,17 +4613,6 @@ export default function App() {
             >
               All Months
             </button>
-            <input
-              type="month"
-              value={selectedMonth === "ALL" ? today().slice(0, 7) : selectedMonth}
-              onChange={(e) =>
-                setEmpKpiFilterMonth((prev) => ({
-                  ...prev,
-                  [uid]: e.target.value || "ALL",
-                }))
-              }
-              style={{ width: "auto", padding: "3px 8px", fontSize: 12 }}
-            />
             <button
               type="button"
               className="btn-secondary btn-sm"
@@ -4791,16 +5127,14 @@ export default function App() {
   function renderEmployeeKpiSection(u: UserProfile, rawCanManage: boolean) {
     const allKpis = u.kpis || [];
     const uid = u._uid || "";
-    const selectedMonth = empKpiFilterMonth[uid] || "ALL";
     const defaultMonth = today().slice(0, 7);
+    const selectedMonth = empKpiFilterMonth[uid] || defaultMonth;
     const activeKpiMonth =
       selectedMonth === "ALL" ? workReportMonthByUid[uid] || defaultMonth : selectedMonth;
     const isLockedForManager = isMonthLockedForRole(u, activeKpiMonth, currentProfile?.role);
     const canManage = rawCanManage && !isLockedForManager;
-    const kpis =
-      selectedMonth === "ALL"
-        ? allKpis
-        : allKpis.filter((k) => !k.effectiveMonth || k.effectiveMonth === selectedMonth);
+    const kpis = getEffectiveKpisForMonth(allKpis, selectedMonth);
+    const hasVirtualCarried = kpis.some((k) => k._isCarriedForward);
     const totalAssignedWeight = Number(
       kpis.reduce((sum, k) => sum + (Number(k.weight) || 0), 0).toFixed(1)
     );
@@ -4812,8 +5146,9 @@ export default function App() {
       freq: systemSettings.frequencies[2] || "Monthly",
       weight: "",
       deadline: "",
-      effectiveMonth: defaultMonth,
+      effectiveMonth: selectedMonth !== "ALL" ? selectedMonth : defaultMonth,
       lowerIsBetter: false,
+      autoCarryForward: true,
     };
 
     const updateDraft = (patch: Partial<typeof draft>) => {
@@ -4877,7 +5212,7 @@ export default function App() {
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
               {br.kpiMaxPoints > 0 ? (
                 <>
-                  KPI: <strong className="mono">{br.kpiPoints} / {br.kpiMaxPoints} pts</strong> ({br.kpiRawPct}%)
+                  KPI: <strong className="mono">{br.kpiPoints} / {br.kpiMaxPoints} pts</strong> ({br.kpiRawPct}% · Max 100%)
                 </>
               ) : (
                 <>KPI: <strong className="mono">0 / 0 pts</strong></>
@@ -4897,7 +5232,38 @@ export default function App() {
               </strong>
             </div>
           </div>
+          {canManage && (
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                style={{ width: "auto", marginTop: 0 }}
+                disabled={syncingWorkLogs}
+                onClick={() => handleSyncEmployeeKpisFromWorkLogs(u)}
+              >
+                {syncingWorkLogs ? "Syncing…" : "↻ Sync Work Logs → KPIs"}
+              </button>
+              {hasVirtualCarried && selectedMonth !== "ALL" && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  style={{ width: "auto", marginTop: 0 }}
+                  onClick={() => handleConfirmCarryForwardForMonth(u, selectedMonth)}
+                >
+                  ↻ Confirm Carry-Forward for {selectedMonth}
+                </button>
+              )}
+            </div>
+          )}
         </div>
+        {hasVirtualCarried && selectedMonth !== "ALL" && (
+          <div className="alert alert-info" style={{ marginBottom: 12, fontSize: 12 }}>
+            <strong>Auto Carry-Forward Preview ({selectedMonth}):</strong> KPIs from the previous cycle are
+            automatically carried forward at <strong>0 progress</strong> so earlier months remain intact. They will
+            auto-save when the employee logs work for <strong>{selectedMonth}</strong> or when you edit/confirm them
+            here.
+          </div>
+        )}
         {isLockedForManager && rawCanManage && (
           <div className="alert alert-danger" style={{ marginBottom: 12 }}>
             🔒 Effective Month <strong>{activeKpiMonth}</strong> is Finalized &amp; Approved by HR. Quantitative KPI
@@ -4914,6 +5280,7 @@ export default function App() {
         {kpis.map((k) => {
           const pct = kpiPercent(k);
           const dl = getDeadlineStatus(k);
+          const aggMode = getKpiAggregationMode(k);
           return (
             <div key={k.id} className="kpi-card">
               <div className="kpi-header">
@@ -4934,6 +5301,33 @@ export default function App() {
                     >
                       Effective Month: {k.effectiveMonth || "All / Ongoing"}
                     </span>
+                    {k._isCarriedForward && (
+                      <span
+                        style={{
+                          fontSize: 10,
+                          fontWeight: 700,
+                          background: "#e6f4f1",
+                          color: "#038387",
+                          border: "1px solid #b2dfdb",
+                          padding: "1px 6px",
+                          borderRadius: 4,
+                        }}
+                      >
+                        ↻ Carried Forward from {k._carriedFromMonth || "Prior Cycle"}
+                      </span>
+                    )}
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        background: aggMode === "average" ? "#f6f2fb" : "#f3f2f1",
+                        color: aggMode === "average" ? "#5c2d91" : "#605e5c",
+                        padding: "1px 6px",
+                        borderRadius: 4,
+                      }}
+                    >
+                      {aggMode === "average" ? "Avg (%)" : "Sum"}
+                    </span>
                     <span
                       style={{
                         fontSize: 10,
@@ -4945,6 +5339,18 @@ export default function App() {
                       }}
                     >
                       {k.lowerIsBetter ? "↓ Lower is Better" : "↑ Higher is Better"}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        background: k.autoCarryForward === false ? "#fde7e9" : "#dff6dd",
+                        color: k.autoCarryForward === false ? "#a4262c" : "#107c10",
+                        padding: "1px 6px",
+                        borderRadius: 4,
+                      }}
+                    >
+                      {k.autoCarryForward === false ? "One-Time Only" : "↻ Auto Carry-Forward"}
                     </span>
                     {k.frequency && (
                       <span style={{ fontSize: 11, color: "var(--text-secondary)" }}>· {k.frequency}</span>
@@ -4968,7 +5374,15 @@ export default function App() {
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <KpiBadge pct={pct} />
                   {canManage && (
-                    <button className="x-btn" onClick={() => handleRemoveKpiFromEmployee(u, k.id)}>
+                    <button
+                      className="x-btn"
+                      title={
+                        k._isCarriedForward
+                          ? "Stop auto carry-forward for this KPI (keeps past months intact)"
+                          : "Remove KPI"
+                      }
+                      onClick={() => handleRemoveKpiFromEmployee(u, k.id, selectedMonth)}
+                    >
                       ✕
                     </button>
                   )}
@@ -4978,75 +5392,83 @@ export default function App() {
                 <div className={`bar-fill ${barColorClass(pct)}`} style={{ width: `${Math.min(pct, 100)}%` }} />
               </div>
               {canManage && (
-                <div
-                  style={{
-                    marginTop: 8,
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 12,
-                    flexWrap: "wrap",
-                    fontSize: 12,
-                    color: "var(--text-secondary)",
-                    background: "var(--bg-overlay)",
-                    padding: "8px 10px",
-                    borderRadius: 6,
-                    border: "1px solid var(--border-default)",
-                  }}
-                >
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <div className="kpi-inline-controls">
+                  <div className="control-item">
                     <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>Achieved ({k.unit}):</span>
                     <input
                       type="number"
                       step="any"
                       value={k.current ?? 0}
                       onChange={(e) =>
-                        handleUpdateEmployeeKpiFields(u, k.id, { current: Number(e.target.value) || 0 })
+                        handleUpdateEmployeeKpiFields(
+                          u,
+                          k.id,
+                          { current: Number(e.target.value) || 0 },
+                          selectedMonth
+                        )
                       }
                       style={{ width: 78, padding: "3px 6px", fontSize: 12 }}
                     />
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <div className="control-item">
                     <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>Target:</span>
                     <input
                       type="number"
                       step="any"
                       value={k.target}
                       onChange={(e) =>
-                        handleUpdateEmployeeKpiFields(u, k.id, { target: Math.max(0.01, Number(e.target.value) || 1) })
+                        handleUpdateEmployeeKpiFields(
+                          u,
+                          k.id,
+                          { target: Math.max(0.01, Number(e.target.value) || 1) },
+                          selectedMonth
+                        )
                       }
                       style={{ width: 78, padding: "3px 6px", fontSize: 12 }}
                     />
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <div className="control-item">
                     <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>Weight %:</span>
                     <input
                       type="number"
                       value={k.weight}
                       onChange={(e) =>
-                        handleUpdateEmployeeKpiFields(u, k.id, { weight: Math.max(1, Number(e.target.value) || 1) })
+                        handleUpdateEmployeeKpiFields(
+                          u,
+                          k.id,
+                          { weight: Math.max(1, Number(e.target.value) || 1) },
+                          selectedMonth
+                        )
                       }
                       style={{ width: 64, padding: "3px 6px", fontSize: 12 }}
                     />
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <div className="control-item">
                     <span style={{ fontWeight: 600, color: "var(--ms-blue)" }}>Eff. Month:</span>
                     <input
                       type="month"
                       value={k.effectiveMonth || defaultMonth}
-                      onChange={(e) => handleUpdateEmployeeKpiEffectiveMonth(u, k.id, e.target.value)}
+                      onChange={(e) =>
+                        handleUpdateEmployeeKpiEffectiveMonth(u, k.id, e.target.value, selectedMonth)
+                      }
                       style={{ width: "auto", padding: "3px 6px", fontSize: 12 }}
                     />
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <div className="control-item">
                     <span>Direction:</span>
                     <select
                       value={k.lowerIsBetter ? "lower" : "higher"}
                       onChange={(e) =>
-                        handleUpdateEmployeeKpiFields(u, k.id, { lowerIsBetter: e.target.value === "lower" })
+                        handleUpdateEmployeeKpiFields(
+                          u,
+                          k.id,
+                          { lowerIsBetter: e.target.value === "lower" },
+                          selectedMonth
+                        )
                       }
                       style={{ width: "auto", padding: "3px 6px", fontSize: 12 }}
                     >
@@ -5055,12 +5477,52 @@ export default function App() {
                     </select>
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <div className="control-item">
+                    <span>Carry-Forward:</span>
+                    <select
+                      value={k.autoCarryForward === false ? "off" : "on"}
+                      onChange={(e) =>
+                        handleUpdateEmployeeKpiFields(
+                          u,
+                          k.id,
+                          { autoCarryForward: e.target.value === "on" },
+                          selectedMonth
+                        )
+                      }
+                      style={{ width: "auto", padding: "3px 6px", fontSize: 12 }}
+                    >
+                      <option value="on">↻ Auto Carry-Forward</option>
+                      <option value="off">One-Time Only (Stop)</option>
+                    </select>
+                  </div>
+
+                  <div className="control-item">
+                    <span>Calc Mode:</span>
+                    <select
+                      value={getKpiAggregationMode(k)}
+                      onChange={(e) =>
+                        handleUpdateEmployeeKpiFields(
+                          u,
+                          k.id,
+                          { aggregation: e.target.value === "average" ? "average" : "sum" },
+                          selectedMonth
+                        )
+                      }
+                      style={{ width: "auto", padding: "3px 6px", fontSize: 12 }}
+                    >
+                      <option value="sum">Cumulative (Sum)</option>
+                      <option value="average">Daily Average (Avg)</option>
+                    </select>
+                  </div>
+
+                  <div className="control-item">
                     <span>Deadline:</span>
                     <input
                       type="date"
                       value={k.deadline || ""}
-                      onChange={(e) => handleUpdateEmployeeKpiDeadline(u, k.id, e.target.value)}
+                      onChange={(e) =>
+                        handleUpdateEmployeeKpiDeadline(u, k.id, e.target.value, selectedMonth)
+                      }
                       style={{ width: "auto", padding: "3px 6px", fontSize: 12 }}
                     />
                     {k.deadline && (
@@ -5068,7 +5530,7 @@ export default function App() {
                         type="button"
                         className="btn-link"
                         style={{ fontSize: 11, color: "var(--text-secondary)" }}
-                        onClick={() => handleUpdateEmployeeKpiDeadline(u, k.id, "")}
+                        onClick={() => handleUpdateEmployeeKpiDeadline(u, k.id, "", selectedMonth)}
                       >
                         Clear
                       </button>
@@ -5105,6 +5567,8 @@ export default function App() {
                 <label>Target</label>
                 <input
                   type="number"
+                  min={0.01}
+                  step="any"
                   value={draft.target}
                   onChange={(e) => updateDraft({ target: e.target.value })}
                 />
@@ -5130,13 +5594,28 @@ export default function App() {
                 </select>
               </div>
               <div className="form-field">
-                <label>KPI Marks / Weight (Out of 80 · Gap → Work Report)</label>
+                <label>
+                  KPI Marks / Weight (Max 80 · Remaining: {Math.max(0, Number((80 - totalAssignedWeight).toFixed(1)))}%)
+                </label>
                 <input
                   type="number"
+                  min={1}
+                  max={80}
+                  step="any"
                   placeholder={String(Math.max(0, 80 - totalAssignedWeight) || 20)}
                   value={draft.weight}
                   onChange={(e) => updateDraft({ weight: e.target.value })}
                 />
+              </div>
+              <div className="form-field">
+                <label>Daily Work Log Sync Mode</label>
+                <select
+                  value={draft.aggregation || "sum"}
+                  onChange={(e) => updateDraft({ aggregation: e.target.value as "sum" | "average" })}
+                >
+                  <option value="sum">Cumulative (Sum daily inputs)</option>
+                  <option value="average">Daily Average (Avg % across logs)</option>
+                </select>
               </div>
               <div className="form-field">
                 <label>Scoring Direction</label>
@@ -5146,6 +5625,16 @@ export default function App() {
                 >
                   <option value="higher">↑ Higher is Better (Sales/Output)</option>
                   <option value="lower">↓ Lower is Better (Defect/Cost/Time)</option>
+                </select>
+              </div>
+              <div className="form-field">
+                <label>Cycle Rollover (Auto Carry-Forward)</label>
+                <select
+                  value={draft.autoCarryForward === false ? "off" : "on"}
+                  onChange={(e) => updateDraft({ autoCarryForward: e.target.value === "on" })}
+                >
+                  <option value="on">↻ Auto Carry-Forward (by Frequency)</option>
+                  <option value="off">One-Time Only (Do Not Repeat)</option>
                 </select>
               </div>
               <div className="form-field">
@@ -5169,8 +5658,13 @@ export default function App() {
                 />
               </div>
             </div>
+            {empKpiError[uid] && (
+              <div className="alert alert-danger" style={{ marginTop: 10, marginBottom: 0 }}>
+                {empKpiError[uid]}
+              </div>
+            )}
             <button
-              className="btn-primary"
+              className="btn-primary mobile-full-btn"
               style={{ width: "auto", marginTop: 10 }}
               onClick={() => handleAddKpiToEmployee(u)}
             >
@@ -5193,7 +5687,7 @@ export default function App() {
   function renderEmployeeQualitativeSection(u: UserProfile, rawCanManage: boolean) {
     const isEmployeeViewer = currentProfile?.role === "employee";
     const uid = u._uid || u.userId;
-    const selectedFilterMonth = empKpiFilterMonth[uid] || "ALL";
+    const selectedFilterMonth = empKpiFilterMonth[uid] || today().slice(0, 7);
     const qual = getEmployeeQualitative(u, selectedFilterMonth);
     const br = computeAppraisalBreakdown(u, selectedFilterMonth);
     const selfStats = computeSelfAssessmentStats(qual, selectedFilterMonth);
@@ -6025,7 +6519,8 @@ export default function App() {
     const isOpen = expandedEmpUid === uid;
     const isEditing = editingProfileUid === uid;
     const isResettingPass = resettingPassUid === uid;
-    const br = computeAppraisalBreakdown(u);
+    const cardMonth = empKpiFilterMonth[uid] || hrReportMonth || today().slice(0, 7);
+    const br = computeAppraisalBreakdown(u, cardMonth === "ALL" ? undefined : cardMonth);
     const managers = allUsers.filter((m) => m.role === "manager");
 
     return (
@@ -6052,87 +6547,93 @@ export default function App() {
                   </span>
                 )}
               </div>
-              <div className="emp-sub" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div className="emp-sub profile-meta-list" style={{ marginTop: 2 }}>
                 <span>
                   {u.title || ROLE_LABELS[u.role] || u.role} · {u.dept || "—"}
                 </span>
-                <span>·</span>
                 <span>
                   User ID: <strong className="mono" style={{ color: "var(--text-primary)" }}>{u.userId}</strong>
                 </span>
                 {currentProfile?.role === "hr" && (
-                  <>
-                    <span>·</span>
-                    <span>
-                      Password:{" "}
-                      <strong
-                        className="mono"
-                        style={{
-                          color: u.authSecret ? "var(--ms-blue-dark)" : "var(--text-secondary)",
-                          background: "var(--ms-blue-faint)",
-                          padding: "1px 6px",
-                          borderRadius: 4,
-                        }}
-                      >
-                        {u.authSecret || "Not synced"}
-                      </strong>
-                    </span>
-                  </>
+                  <span>
+                    Password:{" "}
+                    <strong
+                      className="mono"
+                      style={{
+                        color: u.authSecret ? "var(--ms-blue-dark)" : "var(--text-secondary)",
+                        background: "var(--ms-blue-faint)",
+                        padding: "1px 6px",
+                        borderRadius: 4,
+                      }}
+                    >
+                      {u.authSecret || "Not synced"}
+                    </strong>
+                  </span>
                 )}
               </div>
             </div>
           </div>
           <div className="emp-head-right">
-            {currentProfile?.role === "hr" && (
-              <button
-                type="button"
-                className="btn-secondary btn-sm"
-                style={{ padding: "4px 10px", fontSize: 11 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setExpandedEmpUid(uid);
-                  setResettingPassUid(uid);
-                  setHrResetNewPass(u.authSecret || "");
-                  setHrResetOldPassHint("");
-                  setHrResetMsg(null);
-                }}
-              >
-                Change Password
-              </button>
-            )}
-            {u.role === "employee" && (
-              <>
-                <div style={{ textAlign: "right", marginRight: 6 }}>
+            <div className="emp-head-meta">
+              {u.role === "employee" ? (
+                <div className="emp-score-summary" style={{ textAlign: "right", marginRight: 6 }}>
                   <span className="mono" style={{ fontSize: 13, color: br.band.color, fontWeight: 700 }}>
                     {br.totalScore}% · {br.band.label}
                   </span>
                   <div className="mono" style={{ fontSize: 10, color: "var(--text-secondary)" }}>
-                    Quant {br.quantPoints}/{br.quantWeight} · Qual {br.qualPoints}/{br.qualWeight}
+                    {cardMonth === "ALL" ? "All Months" : cardMonth} · Quant {br.quantPoints}/{br.quantWeight} · Qual {br.qualPoints}/{br.qualWeight}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn-secondary btn-sm"
-                  style={{ padding: "4px 10px", fontSize: 11 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openEmployeePerformanceDetails(u);
-                  }}
-                >
-                  View Details
-                </button>
-              </>
+              ) : (
+                <div />
+              )}
+              <div className="emp-head-meta-right" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <span className={`role-badge role-badge-${u.role}`}>{ROLE_LABELS[u.role] || u.role}</span>
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" style={{ color: "var(--text-secondary)", flexShrink: 0 }}>
+                  <path
+                    d={isOpen ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+            </div>
+            {(currentProfile?.role === "hr" || u.role === "employee") && (
+              <div className="emp-head-actions">
+                {currentProfile?.role === "hr" && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    style={{ padding: "4px 10px", fontSize: 11 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setExpandedEmpUid(uid);
+                      setResettingPassUid(uid);
+                      setHrResetNewPass(u.authSecret || "");
+                      setHrResetOldPassHint("");
+                      setHrResetMsg(null);
+                    }}
+                  >
+                    Change Password
+                  </button>
+                )}
+                {u.role === "employee" && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    style={{ padding: "4px 10px", fontSize: 11 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openEmployeePerformanceDetails(u);
+                    }}
+                  >
+                    View Details
+                  </button>
+                )}
+              </div>
             )}
-            <span className={`role-badge role-badge-${u.role}`}>{ROLE_LABELS[u.role] || u.role}</span>
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" style={{ color: "var(--text-secondary)" }}>
-              <path
-                d={isOpen ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
           </div>
         </div>
 
@@ -6619,7 +7120,7 @@ export default function App() {
 
   const rankedTeamEmployees = teamUsers
     .map((emp) => {
-      const br = computeAppraisalBreakdown(emp);
+      const br = computeAppraisalBreakdown(emp, mgrDashMonth || undefined);
       return { ...emp, breakdown: br, performanceScore: br.totalScore };
     })
     .sort((a, b) => b.performanceScore - a.performanceScore);
@@ -6813,13 +7314,7 @@ export default function App() {
 
     return (
       <div style={{ marginTop: 20, display: "flex", flexDirection: "column", gap: 18 }}>
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
-            gap: 16,
-          }}
-        >
+        <div className="analytics-grid">
           {/* BELL CURVE CARD */}
           <div className="card" style={{ marginBottom: 0 }}>
             <div className="card-header" style={{ flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
@@ -7082,14 +7577,7 @@ export default function App() {
             </div>
 
             {!options?.isEmployeeSelfView && total > 0 && (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
-                  gap: 6,
-                  marginTop: 10,
-                }}
-              >
+              <div className="bell-buckets-grid">
                 {bellBuckets.map((b) => (
                   <div
                     key={b.id}
@@ -7247,12 +7735,12 @@ export default function App() {
                 </div>
 
                 <div style={{ flex: 1, minWidth: 180, display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, color: "#107c10" }}>
-                      <span style={{ width: 10, height: 10, borderRadius: 2, background: "#107c10", display: "inline-block" }} />
+                      <span style={{ width: 10, height: 10, borderRadius: 2, background: "#107c10", display: "inline-block", flexShrink: 0 }} />
                       Excellent (80% – 100%)
                     </span>
-                    <strong className="mono">
+                    <strong className="mono" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
                       {excCount} ({excPct}%)
                     </strong>
                   </div>
@@ -7260,12 +7748,12 @@ export default function App() {
                     <div className="bar-fill" style={{ width: `${excPct}%`, background: "#107c10" }} />
                   </div>
 
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, color: "#0078d4" }}>
-                      <span style={{ width: 10, height: 10, borderRadius: 2, background: "#0078d4", display: "inline-block" }} />
+                      <span style={{ width: 10, height: 10, borderRadius: 2, background: "#0078d4", display: "inline-block", flexShrink: 0 }} />
                       Good (50% – 79%)
                     </span>
-                    <strong className="mono">
+                    <strong className="mono" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
                       {goodCount} ({goodPct}%)
                     </strong>
                   </div>
@@ -7273,12 +7761,12 @@ export default function App() {
                     <div className="bar-fill" style={{ width: `${goodPct}%`, background: "#0078d4" }} />
                   </div>
 
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, color: "#a4262c" }}>
-                      <span style={{ width: 10, height: 10, borderRadius: 2, background: "#a4262c", display: "inline-block" }} />
+                      <span style={{ width: 10, height: 10, borderRadius: 2, background: "#a4262c", display: "inline-block", flexShrink: 0 }} />
                       Needs Improvement (&lt; 50%)
                     </span>
-                    <strong className="mono">
+                    <strong className="mono" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
                       {lowCount} ({lowPct}%)
                     </strong>
                   </div>
@@ -7432,16 +7920,17 @@ export default function App() {
       <header className="app-header">
         <div className="brand">
           <div className="brand-icon">KL</div>
-          <span>KPI Ledger</span>
+          <span className="brand-title">KPI Ledger</span>
         </div>
         <div className="header-right">
           <div className="who">
             <span className="who-name">{currentProfile.name}</span>
-            <span style={{ opacity: 0.6 }}>·</span>
-            <span>{ROLE_LABELS[currentProfile.role] || currentProfile.role}</span>
+            <span className="who-sep" style={{ opacity: 0.6 }}>·</span>
+            <span className="who-role">{ROLE_LABELS[currentProfile.role] || currentProfile.role}</span>
           </div>
           <button
             className="btn-logout"
+            title="Change Password"
             onClick={() => {
               setSelfOldPass("");
               setSelfNewPass("");
@@ -7450,10 +7939,21 @@ export default function App() {
               setShowChangePassModal(true);
             }}
           >
-            Change Password
+            <span className="desktop-text">Change Password</span>
+            <span className="mobile-text">Password</span>
           </button>
-          <button className="btn-logout" onClick={() => signOut(auth)}>
-            Sign Out
+          <button
+            className="btn-logout"
+            title="Sign Out"
+            onClick={() => {
+              setAllUsers([]);
+              setTeamUsers([]);
+              setMonthLogs([]);
+              signOut(auth);
+            }}
+          >
+            <span className="desktop-text">Sign Out</span>
+            <span className="mobile-text">Exit</span>
           </button>
         </div>
       </header>
@@ -7747,7 +8247,7 @@ export default function App() {
                     No Quantitative KPIs assigned to this employee yet.
                   </p>
                 ) : (
-                  <div style={{ overflowX: "auto" }}>
+                  <div className="table-responsive">
                     <table>
                       <thead>
                         <tr>
@@ -7834,7 +8334,7 @@ export default function App() {
                       No behavioral competencies rated yet.
                     </p>
                   ) : (
-                    <div style={{ overflowX: "auto" }}>
+                    <div className="table-responsive">
                       <table>
                         <thead>
                           <tr>
@@ -8189,7 +8689,7 @@ export default function App() {
                     No daily work reports found for {detailFilterMode === "all" ? "this employee" : detailMonth}.
                   </p>
                 ) : (
-                  <div style={{ overflowX: "auto" }}>
+                  <div className="table-responsive">
                     <table>
                       <thead>
                         <tr>
@@ -8439,15 +8939,77 @@ export default function App() {
 
             {/* Employee Dashboard */}
             {currentProfile.role === "employee" && (() => {
-              const kpis = currentProfile.kpis || [];
+              const currentMonthKey = today().slice(0, 7);
+              const kpis = getEffectiveKpisForMonth(currentProfile.kpis, empDashMonth);
               const kras = currentProfile.kras || [];
-              const br = computeAppraisalBreakdown(currentProfile);
-              const qual = getEmployeeQualitative(currentProfile);
-              const selfStats = computeSelfAssessmentStats(qual);
+              const br = computeAppraisalBreakdown(currentProfile, empDashMonth);
+              const qual = getEmployeeQualitative(currentProfile, empDashMonth);
+              const selfStats = computeSelfAssessmentStats(qual, empDashMonth);
               const quantBand = getPerformanceBand(br.kpiRawPct);
 
               return (
                 <>
+                  {/* Dashboard Period Selector (Defaults to Current Month) */}
+                  <div
+                    className="card"
+                    style={{
+                      marginBottom: 12,
+                      padding: "10px 14px",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 10,
+                      background: "linear-gradient(135deg, #eff6fc 0%, #ffffff 100%)",
+                      borderColor: "var(--ms-blue-light)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>
+                        Dashboard Period:
+                      </span>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: "var(--ms-blue)",
+                          color: "#ffffff",
+                          padding: "2px 8px",
+                          borderRadius: 4,
+                        }}
+                      >
+                        {empDashMonth === "ALL" ? "All Months" : empDashMonth}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <input
+                        type="month"
+                        value={empDashMonth === "ALL" ? currentMonthKey : empDashMonth}
+                        onChange={(e) => setEmpDashMonth(e.target.value || currentMonthKey)}
+                        style={{ width: "auto", padding: "3px 8px", fontSize: 12 }}
+                      />
+                      {empDashMonth !== currentMonthKey && (
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                          onClick={() => setEmpDashMonth(currentMonthKey)}
+                        >
+                          Current Month
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={empDashMonth === "ALL" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                        style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                        onClick={() => setEmpDashMonth("ALL")}
+                      >
+                        All Months
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Compact Role Profile Strip at Top of Dashboard */}
                   <div className="card" style={{ marginBottom: 16, padding: "14px 16px" }}>
                     <div
@@ -8479,17 +9041,12 @@ export default function App() {
                               ({currentProfile.title || "Employee"})
                             </span>
                           </div>
-                          <div style={{ fontSize: 12, color: "var(--text-secondary)", display: "flex", gap: 10, flexWrap: "wrap", marginTop: 2 }}>
+                          <div className="profile-meta-list">
                             <span>User ID: <strong className="mono">{currentProfile.userId}</strong></span>
-                            <span>·</span>
                             <span>Emp ID: <strong>{currentProfile.employeeCode || "—"}</strong></span>
-                            <span>·</span>
                             <span>Dept: <strong>{currentProfile.dept || "—"}</strong></span>
-                            <span>·</span>
                             <span>Office: <strong>{currentProfile.factory || "—"}</strong></span>
-                            <span>·</span>
                             <span>Line Manager: <strong>{currentProfile.managerUserId || "—"}</strong></span>
-                            <span>·</span>
                             <span>Cycle: <strong>{currentProfile.appraisalCycle || "—"}</strong></span>
                           </div>
                         </div>
@@ -8572,27 +9129,22 @@ export default function App() {
                     </div>
                     <div className="stat-chip">
                       <div className="stat-chip-value">{kpis.length}</div>
-                      <div className="stat-chip-label">Assigned KPIs</div>
+                      <div className="stat-chip-label">
+                        Active KPIs ({empDashMonth === "ALL" ? "All" : empDashMonth})
+                      </div>
                     </div>
                   </div>
 
-                  <div
-                    style={{
-                      marginTop: 20,
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
-                      gap: 16,
-                    }}
-                  >
+                  <div className="dashboard-two-col">
                     <div className="card" style={{ marginBottom: 0 }}>
                       <div className="card-header">
                         <div className="card-title">My Performance & Self-Assessment Summary</div>
                       </div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                         <div style={{ fontSize: 13 }}>
-                          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, marginBottom: 4 }}>
                             <span>Segment A: My Quantitative KPIs</span>
-                            <strong className="mono">
+                            <strong className="mono" style={{ textAlign: "right", whiteSpace: "nowrap", flexShrink: 0 }}>
                               {br.kpiMaxPoints > 0
                                 ? `${br.kpiPoints} / ${br.kpiMaxPoints} pts (${br.kpiRawPct}%)`
                                 : "Daily Work Report Mode"}
@@ -8611,9 +9163,9 @@ export default function App() {
 
                         {selfStats.mode === "competencies" && (
                           <div style={{ fontSize: 13 }}>
-                            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, marginBottom: 4 }}>
                               <span>Segment B: My Competency Self-Assessment</span>
-                              <strong className="mono">
+                              <strong className="mono" style={{ textAlign: "right", whiteSpace: "nowrap", flexShrink: 0 }}>
                                 {selfStats.ratedCount > 0
                                   ? `${selfStats.selfRawPct}% (${selfStats.ratedCount}/${selfStats.totalCount} Rated)`
                                   : `0/${selfStats.totalCount} Rated`}
@@ -8631,7 +9183,7 @@ export default function App() {
                           </div>
                         )}
 
-                        <div style={{ paddingTop: 6, display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <div className="dashboard-action-buttons" style={{ paddingTop: 6, display: "flex", gap: 8, flexWrap: "wrap" }}>
                           <button
                             className="btn-primary"
                             style={{ width: "auto", marginTop: 0 }}
@@ -8654,31 +9206,49 @@ export default function App() {
                     <div className="card" style={{ marginBottom: 0 }}>
                       <div className="card-header">
                         <div>
-                          <div className="card-title">My KPI Achievement Graph</div>
+                          <div className="card-title">
+                            My KPI Achievement Graph ({empDashMonth === "ALL" ? "All Months" : empDashMonth})
+                          </div>
                           <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
-                            Individual KPI progress against assigned targets
+                            Individual KPI progress against assigned targets (Max 100%)
                           </div>
                         </div>
                       </div>
                       {kpis.length === 0 ? (
                         <div style={{ fontSize: 12, color: "var(--text-secondary)", padding: "12px 0" }}>
-                          No Quantitative KPIs assigned yet.
+                          No Quantitative KPIs active for {empDashMonth === "ALL" ? "your profile" : empDashMonth}.
                         </div>
                       ) : (
                         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                           {kpis.map((k) => {
                             const pct = Math.round(kpiPercent(k));
                             const band = getPerformanceBand(pct);
+                            const isAvg = getKpiAggregationMode(k) === "average";
                             return (
                               <div key={k.id} style={{ fontSize: 12 }}>
-                                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
+                                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 3 }}>
                                   <span style={{ fontWeight: 600 }}>
                                     {k.title}{" "}
                                     <span style={{ color: "var(--text-secondary)", fontWeight: 400 }}>
-                                      (Wt: {k.weight || 0}%)
+                                      (Wt: {k.weight}%{isAvg ? " · Avg" : ""})
                                     </span>
+                                    {k._isCarriedForward && (
+                                      <span
+                                        style={{
+                                          marginLeft: 6,
+                                          fontSize: 10,
+                                          fontWeight: 700,
+                                          color: "#038387",
+                                          background: "#e6f4f1",
+                                          padding: "1px 5px",
+                                          borderRadius: 4,
+                                        }}
+                                      >
+                                        ↻ Carried Forward
+                                      </span>
+                                    )}
                                   </span>
-                                  <span className="mono" style={{ fontWeight: 700, color: band.color }}>
+                                  <span className="mono" style={{ fontWeight: 700, color: band.color, whiteSpace: "nowrap" }}>
                                     {k.current}/{k.target} {k.unit} ({pct}%)
                                   </span>
                                 </div>
@@ -8702,6 +9272,90 @@ export default function App() {
             {/* HR Dashboard */}
             {currentProfile.role === "hr" && (
               <>
+                <div
+                  className="card"
+                  style={{
+                    marginBottom: 14,
+                    padding: "10px 14px",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 10,
+                    background: "linear-gradient(135deg, #eff6fc 0%, #ffffff 100%)",
+                    borderColor: "var(--ms-blue-light)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>
+                      HR Dashboard Period:
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        background: "var(--ms-blue)",
+                        color: "#ffffff",
+                        padding: "2px 8px",
+                        borderRadius: 4,
+                      }}
+                    >
+                      {hrReportPeriodMode === "year" ? `Yearly Avg (${hrReportYear})` : hrReportMonth || today().slice(0, 7)}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    {hrReportPeriodMode === "month" && (
+                      <input
+                        type="month"
+                        value={hrReportMonth}
+                        onChange={(e) => setHrReportMonth(e.target.value || today().slice(0, 7))}
+                        style={{ width: "auto", padding: "3px 8px", fontSize: 12 }}
+                      />
+                    )}
+                    {hrReportPeriodMode === "month" && hrReportMonth !== today().slice(0, 7) && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                        onClick={() => setHrReportMonth(today().slice(0, 7))}
+                      >
+                        Current Month
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={hrReportPeriodMode === "month" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                      style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                      onClick={() => setHrReportPeriodMode("month")}
+                    >
+                      Monthly
+                    </button>
+                    <button
+                      type="button"
+                      className={hrReportPeriodMode === "year" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                      style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                      onClick={() => setHrReportPeriodMode("year")}
+                    >
+                      Yearly Avg
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                      disabled={syncingWorkLogs}
+                      onClick={() => handleSyncAllEmployeesKpisFromWorkLogs(employeesOnly)}
+                    >
+                      {syncingWorkLogs ? "Syncing…" : "↻ Sync Work Logs → KPIs"}
+                    </button>
+                  </div>
+                </div>
+                {syncWorkLogMsg && (
+                  <div className="alert alert-info" style={{ marginBottom: 14, fontSize: 12 }}>
+                    {syncWorkLogMsg}
+                  </div>
+                )}
+
                 <div className="stat-grid">
                   <div className="stat-chip">
                     <div className="stat-chip-value">{employeesOnly.length}</div>
@@ -8911,7 +9565,7 @@ export default function App() {
                       );
                     })()}
 
-                    <div style={{ overflowX: "auto", marginTop: 10 }}>
+                    <div className="table-responsive" style={{ marginTop: 10 }}>
                       <table>
                         <thead>
                           <tr>
@@ -9034,6 +9688,80 @@ export default function App() {
             {/* Line Manager Dashboard */}
             {currentProfile.role === "manager" && (
               <>
+                <div
+                  className="card"
+                  style={{
+                    marginBottom: 14,
+                    padding: "10px 14px",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 10,
+                    background: "linear-gradient(135deg, #eff6fc 0%, #ffffff 100%)",
+                    borderColor: "var(--ms-blue-light)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-primary)" }}>
+                      Team Dashboard Period:
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        background: "var(--ms-blue)",
+                        color: "#ffffff",
+                        padding: "2px 8px",
+                        borderRadius: 4,
+                      }}
+                    >
+                      {mgrDashMonth === "ALL" ? "All Months" : mgrDashMonth}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <input
+                      type="month"
+                      value={mgrDashMonth === "ALL" ? today().slice(0, 7) : mgrDashMonth}
+                      onChange={(e) => setMgrDashMonth(e.target.value || today().slice(0, 7))}
+                      style={{ width: "auto", padding: "3px 8px", fontSize: 12 }}
+                    />
+                    {mgrDashMonth !== today().slice(0, 7) && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                        onClick={() => setMgrDashMonth(today().slice(0, 7))}
+                      >
+                        Current Month
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={mgrDashMonth === "ALL" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                      style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                      onClick={() => setMgrDashMonth("ALL")}
+                    >
+                      All Months
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      style={{ width: "auto", marginTop: 0, padding: "4px 10px" }}
+                      disabled={syncingWorkLogs}
+                      onClick={() => handleSyncAllEmployeesKpisFromWorkLogs(teamUsers)}
+                    >
+                      {syncingWorkLogs ? "Syncing…" : "↻ Sync Work Logs → KPIs"}
+                    </button>
+                  </div>
+                </div>
+                {syncWorkLogMsg && (
+                  <div className="alert alert-info" style={{ marginBottom: 14, fontSize: 12 }}>
+                    {syncWorkLogMsg}
+                  </div>
+                )}
+
                 <div className="stat-grid">
                   <div className="stat-chip">
                     <div className="stat-chip-value">{teamUsers.length}</div>
@@ -9041,17 +9769,17 @@ export default function App() {
                   </div>
                   <div className="stat-chip">
                     <div className="stat-chip-value">
-                      {teamUsers.length > 0
+                      {rankedTeamEmployees.length > 0
                         ? Math.round(
-                            teamUsers.reduce(
-                              (acc, u) => acc + computeAppraisalBreakdown(u).totalScore,
-                              0
-                            ) / teamUsers.length
+                            rankedTeamEmployees.reduce((acc, u) => acc + u.performanceScore, 0) /
+                              rankedTeamEmployees.length
                           )
                         : 0}
                       %
                     </div>
-                    <div className="stat-chip-label">Avg Team Score</div>
+                    <div className="stat-chip-label">
+                      Avg Team Score ({mgrDashMonth === "ALL" ? "All Months" : mgrDashMonth})
+                    </div>
                   </div>
                 </div>
 
@@ -9074,7 +9802,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div style={{ overflowX: "auto", marginTop: 10 }}>
+                  <div className="table-responsive" style={{ marginTop: 10 }}>
                     <table>
                       <thead>
                         <tr>
@@ -9668,8 +10396,9 @@ export default function App() {
               </div>
 
               {(() => {
-                const selfFilterMonth = empKpiFilterMonth[currentProfile._uid || currentProfile.userId] || "ALL";
-                const myFilteredKpis = filterKpisByEffectiveMonth(currentProfile.kpis || [], selfFilterMonth);
+                const selfFilterMonth =
+                  empKpiFilterMonth[currentProfile._uid || currentProfile.userId] || today().slice(0, 7);
+                const myFilteredKpis = getEffectiveKpisForMonth(currentProfile.kpis || [], selfFilterMonth);
                 if (!currentProfile.kpis || currentProfile.kpis.length === 0) {
                   return (
                     <div className="alert alert-info" style={{ marginBottom: 0 }}>
@@ -9688,6 +10417,7 @@ export default function App() {
                 return myFilteredKpis.map((k) => {
                   const pct = kpiPercent(k);
                   const dl = getDeadlineStatus(k);
+                  const aggMode = getKpiAggregationMode(k);
                   return (
                     <div key={k.id} className="kpi-card">
                       <div className="kpi-header">
@@ -9711,6 +10441,35 @@ export default function App() {
                             >
                               Effective Month: {k.effectiveMonth || "All Months"}
                             </span>
+                            {k._isCarriedForward && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: "#038387",
+                                  background: "#e6f4f1",
+                                  border: "1px solid #b2dfdb",
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                }}
+                              >
+                                ↻ Auto Carried Forward
+                              </span>
+                            )}
+                            {aggMode === "average" && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: "#5c2d91",
+                                  background: "#f6f2fb",
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                }}
+                              >
+                                Avg (%)
+                              </span>
+                            )}
                           </div>
                           <div className="kpi-meta" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                             <span>
@@ -9746,7 +10505,12 @@ export default function App() {
                           alignItems: "center",
                         }}
                       >
-                        <span>Tracking Mode: Automated via Daily Work Log</span>
+                        <span>
+                          Tracking Mode:{" "}
+                          {aggMode === "average"
+                            ? "Automated Average (%) via Daily Work Log"
+                            : "Automated Cumulative via Daily Work Log"}
+                        </span>
                         <button className="btn-link" onClick={() => setActiveTab("worklog")}>
                           Log Work →
                         </button>
@@ -9762,7 +10526,10 @@ export default function App() {
         )}
 
         {/* ================= EMPLOYEE: DAILY WORK LOG ================= */}
-        {activeTab === "worklog" && (
+        {activeTab === "worklog" && (() => {
+          const worklogTargetMonth = (worklogDate || today()).slice(0, 7);
+          const activeWorklogKpis = getEffectiveKpisForMonth(currentProfile.kpis, worklogTargetMonth);
+          return (
           <div className="tab-panel">
             <div className="page-header">
               <div>
@@ -9774,8 +10541,21 @@ export default function App() {
             </div>
 
             <div className="card" style={{ marginBottom: 20 }}>
-              <div className="card-header">
+              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div className="card-title">Submit Daily Work Report</div>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    background: "var(--ms-blue-faint)",
+                    color: "var(--ms-blue)",
+                    padding: "2px 8px",
+                    borderRadius: 4,
+                  }}
+                >
+                  Target Cycle: {worklogTargetMonth} ({activeWorklogKpis.length} Active KPI{activeWorklogKpis.length === 1 ? "" : "s"})
+                </span>
               </div>
               <div className="form-grid" style={{ maxWidth: 420, marginBottom: 16 }}>
                 <div
@@ -9785,6 +10565,7 @@ export default function App() {
                   <label style={{ marginBottom: 0, whiteSpace: "nowrap" }}>Work Date (Activity Date)</label>
                   <input
                     type="date"
+                    max={today()}
                     style={{ width: "auto" }}
                     value={worklogDate}
                     onChange={(e) => setWorklogDate(e.target.value)}
@@ -9793,14 +10574,15 @@ export default function App() {
               </div>
 
               <div style={{ marginBottom: 16 }}>
-                {(!currentProfile.kpis || currentProfile.kpis.length === 0) ? (
+                {activeWorklogKpis.length === 0 ? (
                   <div className="alert alert-info" style={{ marginBottom: 12 }}>
-                    No Quantitative KPIs have been assigned yet. You can still submit your Additional / Non-KPI daily
-                    activities below.
+                    No Quantitative KPIs are active for <strong>{worklogTargetMonth}</strong>. You can still submit
+                    your Additional / Non-KPI daily activities below.
                   </div>
                 ) : (
-                  currentProfile.kpis.map((k) => {
+                  activeWorklogKpis.map((k) => {
                     const dl = getDeadlineStatus(k);
+                    const isAvgMode = getKpiAggregationMode(k) === "average";
                     return (
                       <div
                         key={k.id}
@@ -9831,13 +10613,42 @@ export default function App() {
                                 borderRadius: 4,
                               }}
                             >
-                              Effective Month: {k.effectiveMonth || "All Months"}
+                              Effective Month: {k.effectiveMonth || worklogTargetMonth}
                             </span>
+                            {k._isCarriedForward && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: "#038387",
+                                  background: "#e6f4f1",
+                                  border: "1px solid #b2dfdb",
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                }}
+                              >
+                                ↻ Auto Carried Forward (Fresh for {worklogTargetMonth})
+                              </span>
+                            )}
+                            {isAvgMode && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: "#5c2d91",
+                                  background: "#f6f2fb",
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                }}
+                              >
+                                Avg Mode (%)
+                              </span>
+                            )}
                             <span
                               className="mono"
                               style={{ fontSize: 12, color: "var(--text-secondary)" }}
                             >
-                              Current: {fmtVal(k.current, k.unit)} / Target: {fmtVal(k.target, k.unit)}
+                              Current{isAvgMode ? " Avg" : ""}: {fmtVal(k.current, k.unit)} / Target: {fmtVal(k.target, k.unit)}
                             </span>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-secondary)" }}>
@@ -9853,18 +10664,16 @@ export default function App() {
                             )}
                           </div>
                         </div>
-                        <div
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "minmax(180px, 240px) 1fr",
-                            gap: 14,
-                            alignItems: "start",
-                          }}
-                        >
+                        <div className="worklog-entry-grid">
                           <div className="form-field">
-                            <label>Today's Quantity / Achievement ({k.unit})</label>
+                            <label>
+                              {isAvgMode
+                                ? "Today's Achievement (%) — Auto-Averaged"
+                                : `Today's Quantity / Achievement (${k.unit})`}
+                            </label>
                             <input
                               type="number"
+                              min={0}
                               step="any"
                               placeholder="0"
                               value={worklogQty[k.id] || ""}
@@ -9930,8 +10739,8 @@ export default function App() {
                     <label>Other Work Summary / Non-KPI Tasks Completed</label>
                     <textarea
                       rows={3}
-                      style={{ minHeight: 76, resize: "vertical", lineHeight: 1.45 }}
-                      placeholder="Summarize any additional responsibilities, ad-hoc assignments, internal coordination, meetings, or operational tasks completed outside your assigned KPIs…"
+                      style={{ minHeight: 92, resize: "vertical", lineHeight: 1.45 }}
+                      placeholder="Summarize ad-hoc tasks, meetings, or general duties completed today…"
                       value={worklogOtherTasks}
                       onChange={(e) => setWorklogOtherTasks(e.target.value)}
                     />
@@ -9952,7 +10761,7 @@ export default function App() {
                       </div>
                     )}
                     <button
-                      className="btn-primary"
+                      className="btn-primary mobile-full-btn"
                       style={{ width: "auto", padding: "10px 24px" }}
                       disabled={isSelectedWorklogLocked}
                       onClick={handleSubmitDailyWorkLog}
@@ -9977,7 +10786,7 @@ export default function App() {
             <div className="card">
               <div className="card-header" style={{ flexWrap: "wrap", gap: 12 }}>
                 <div className="card-title">Monthly Work Report History</div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <input
                     type="month"
                     style={{ width: "auto", margin: 0 }}
@@ -10020,7 +10829,7 @@ export default function App() {
                   No work reports logged for {historyMonth}.
                 </p>
               ) : (
-                <div style={{ overflowX: "auto", marginTop: 10 }}>
+                <div className="table-responsive" style={{ marginTop: 10 }}>
                   <table>
                     <thead>
                       <tr>
@@ -10084,7 +10893,8 @@ export default function App() {
               )}
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* ================= HR: SYSTEM SETTINGS ================= */}
         {activeTab === "settings" && (
@@ -10116,11 +10926,11 @@ export default function App() {
               </p>
               <button
                 type="button"
-                className="btn-primary"
+                className="btn-primary mobile-full-btn"
                 style={{
                   width: "auto",
                   marginTop: 0,
-                  padding: "9px 18px",
+                  padding: "10px 18px",
                 }}
                 onClick={async () => {
                   try {

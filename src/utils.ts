@@ -11,6 +11,14 @@ export interface KpiItem {
   lowerIsBetter?: boolean;
   deadline?: string;
   effectiveMonth?: string; // YYYY-MM (e.g. "2026-10")
+  autoCarryForward?: boolean; // default true unless explicitly set to false
+  sourceKpiId?: string; // lineage root ID across carried-forward periods
+  aggregation?: "sum" | "average"; // default: "average" for "%" unit, else "sum"
+}
+
+export interface ResolvedKpiItem extends KpiItem {
+  _isCarriedForward?: boolean;
+  _carriedFromMonth?: string;
 }
 
 export interface KraObjective {
@@ -252,10 +260,223 @@ export function getEmployeeWorkReportEval(
   return undefined;
 }
 
-export function filterKpisByEffectiveMonth(kpis: KpiItem[] | undefined, targetMonth?: string): KpiItem[] {
+export function getKpiAggregationMode(
+  k: Pick<KpiItem, "unit" | "aggregation">
+): "sum" | "average" {
+  if (k.aggregation === "average") {
+    return "average";
+  }
+  return "sum";
+}
+
+export function getKpiPeriodKey(monthStr: string, frequency?: string): string {
+  const m = (monthStr || today().slice(0, 7)).slice(0, 7);
+  const freq = (frequency || "Monthly").trim().toLowerCase();
+  if (freq.includes("year") || freq.includes("annual")) {
+    return m.slice(0, 4); // e.g. "2026"
+  }
+  if (freq.includes("quarter")) {
+    const monthNum = Number(m.slice(5, 7)) || 1;
+    const q = Math.floor((monthNum - 1) / 3) + 1;
+    return `${m.slice(0, 4)}-Q${q}`; // e.g. "2026-Q4"
+  }
+  return m; // Daily / Weekly / Monthly reset per calendar month YYYY-MM
+}
+
+export function doesKpiCoverMonth(k: KpiItem, targetMonth?: string): boolean {
+  if (!targetMonth || targetMonth === "ALL" || targetMonth === "all") return true;
+  if (!k.effectiveMonth) return true;
+  return getKpiPeriodKey(k.effectiveMonth, k.frequency) === getKpiPeriodKey(targetMonth, k.frequency);
+}
+
+export function doesDateBelongToKpiPeriod(dateStr: string, k: KpiItem): boolean {
+  if (!dateStr || dateStr.length < 7) return false;
+  if (!k.effectiveMonth) return true;
+  return doesKpiCoverMonth(k, dateStr.slice(0, 7));
+}
+
+export function stripVirtualKpiFields(k: ResolvedKpiItem): KpiItem {
+  const clean: KpiItem = {
+    id: k.id,
+    title: k.title,
+    target: Number(k.target) || 1,
+    current: Number(k.current) || 0,
+    unit: k.unit || "%",
+    weight: Number(k.weight) || 0,
+    ...(k.frequency ? { frequency: k.frequency } : {}),
+    ...(typeof k.lowerIsBetter === "boolean" ? { lowerIsBetter: k.lowerIsBetter } : {}),
+    ...(k.deadline ? { deadline: k.deadline } : {}),
+    ...(k.effectiveMonth ? { effectiveMonth: k.effectiveMonth } : {}),
+    ...(typeof k.autoCarryForward === "boolean" ? { autoCarryForward: k.autoCarryForward } : {}),
+    ...(k.sourceKpiId ? { sourceKpiId: k.sourceKpiId } : {}),
+    ...(k.aggregation ? { aggregation: k.aggregation } : {}),
+  };
+  return clean;
+}
+
+export function getEffectiveKpisForMonth(
+  kpis: KpiItem[] | undefined,
+  targetMonth?: string
+): ResolvedKpiItem[] {
   const list = kpis || [];
-  if (!targetMonth || targetMonth === "ALL" || targetMonth === "all") return list;
-  return list.filter((k) => !k.effectiveMonth || k.effectiveMonth === targetMonth);
+  if (!targetMonth || targetMonth === "ALL" || targetMonth === "all") {
+    return list;
+  }
+
+  const directMatches: ResolvedKpiItem[] = list.filter((k) => doesKpiCoverMonth(k, targetMonth));
+
+  const coveredLineages = new Set<string>();
+  const coveredTitles = new Set<string>();
+  directMatches.forEach((k) => {
+    coveredLineages.add(k.sourceKpiId || k.id);
+    const normTitle = (k.title || "").trim().toLowerCase();
+    if (normTitle) coveredTitles.add(normTitle);
+  });
+
+  // Group earlier KPIs by lineage (sourceKpiId or normalized title) and keep the latest earlier period
+  const latestByLineage = new Map<string, KpiItem>();
+  list.forEach((k) => {
+    if (!k.effectiveMonth) return;
+    if (k.effectiveMonth >= targetMonth) return;
+    if (doesKpiCoverMonth(k, targetMonth)) return;
+    const lineageKey = k.sourceKpiId || (k.title || "").trim().toLowerCase() || k.id;
+    const existing = latestByLineage.get(lineageKey);
+    if (!existing || (k.effectiveMonth || "") > (existing.effectiveMonth || "")) {
+      latestByLineage.set(lineageKey, k);
+    }
+  });
+
+  const carriedMatches: ResolvedKpiItem[] = [];
+  latestByLineage.forEach((prev) => {
+    if (prev.autoCarryForward === false) return;
+    const rootId = prev.sourceKpiId || prev.id;
+    const normTitle = (prev.title || "").trim().toLowerCase();
+    if (coveredLineages.has(rootId) || (normTitle && coveredTitles.has(normTitle))) {
+      return;
+    }
+    const periodKey = getKpiPeriodKey(targetMonth, prev.frequency);
+    const carried: ResolvedKpiItem = {
+      ...prev,
+      id: `cf_${rootId}_${periodKey}`,
+      sourceKpiId: rootId,
+      effectiveMonth: targetMonth,
+      current: 0,
+      autoCarryForward: true,
+      _isCarriedForward: true,
+      _carriedFromMonth: prev.effectiveMonth,
+    };
+    delete carried.deadline;
+    carriedMatches.push(carried);
+    coveredLineages.add(rootId);
+    if (normTitle) coveredTitles.add(normTitle);
+  });
+
+  return [...directMatches, ...carriedMatches];
+}
+
+export function filterKpisByEffectiveMonth(kpis: KpiItem[] | undefined, targetMonth?: string): ResolvedKpiItem[] {
+  return getEffectiveKpisForMonth(kpis, targetMonth);
+}
+
+/**
+ * Reconciles an employee's KPIs against their actual worklogs:
+ * 1. Auto-materializes carried-forward KPIs for any month that already has matching worklog entries
+ *    (e.g. December worklogs submitted against older November KPI IDs before carry-forward was added).
+ * 2. Recalculates each period-scoped KPI's `current` strictly from worklog entries within that KPI's period
+ *    (so November only counts November logs, December only counts December logs).
+ * 3. Preserves manual KPI `current` values when a KPI has zero matching worklogs (unless explicitly forced via forceRecalcKpiIds).
+ */
+export function reconcileKpisWithWorkLogs(
+  existingKpis: KpiItem[] | undefined,
+  logs: WorkLogDoc[],
+  forceRecalcKpiIds?: Set<string>
+): { kpis: KpiItem[]; changed: boolean } {
+  const baseList = existingKpis || [];
+  if (baseList.length === 0) {
+    return { kpis: [], changed: false };
+  }
+  const working: KpiItem[] = baseList.map((k) => ({ ...k }));
+  let changed = false;
+
+  // Collect all months present in worklogs (chronologically)
+  const logMonths = Array.from(
+    new Set(
+      (logs || [])
+        .filter((l) => l.date && l.date.length >= 7 && (l.entries || []).some((e) => Number(e.quantity) > 0))
+        .map((l) => l.date.slice(0, 7))
+    )
+  ).sort();
+
+  const entryMatchesKpi = (e: WorkLogEntry, k: KpiItem, periodKpis: KpiItem[]): boolean => {
+    if (e.kpiId && e.kpiId === k.id) return true;
+    const hasExactIdOwnerInPeriod = Boolean(e.kpiId && periodKpis.some((pk) => pk.id === e.kpiId));
+    if (hasExactIdOwnerInPeriod) return false;
+    if (k.sourceKpiId && e.kpiId && e.kpiId === k.sourceKpiId) return true;
+    const normEntryTitle = (e.kpiTitle || "").trim().toLowerCase();
+    const normKpiTitle = (k.title || "").trim().toLowerCase();
+    if (normEntryTitle && normKpiTitle && normEntryTitle === normKpiTitle) return true;
+    return false;
+  };
+
+  // Phase 1: Auto-materialize carried-forward KPIs for any month that already has matching worklog entries
+  logMonths.forEach((monthStr) => {
+    const monthLogs = (logs || []).filter((l) => l.date && l.date.startsWith(monthStr));
+    const resolved = getEffectiveKpisForMonth(working, monthStr);
+    const existingIds = new Set(working.map((k) => k.id));
+
+    resolved.forEach((rk) => {
+      if (!rk._isCarriedForward || existingIds.has(rk.id)) return;
+      const hasMatchingLog = monthLogs.some((lg) =>
+        (lg.entries || []).some((e) => Number(e.quantity) > 0 && entryMatchesKpi(e, rk, resolved))
+      );
+      if (hasMatchingLog) {
+        working.push(stripVirtualKpiFields(rk));
+        existingIds.add(rk.id);
+        changed = true;
+      }
+    });
+  });
+
+  // Phase 2: Recalculate `current` strictly from entries within each KPI's active period
+  const nextKpis = working.map((k) => {
+    const periodPeers = k.effectiveMonth
+      ? working.filter((other) => doesKpiCoverMonth(other, k.effectiveMonth))
+      : working;
+
+    const matchedValues: number[] = [];
+    (logs || []).forEach((lg) => {
+      if (!doesDateBelongToKpiPeriod(lg.date, k)) return;
+      (lg.entries || []).forEach((e) => {
+        const qty = Number(e.quantity) || 0;
+        if (qty > 0 && entryMatchesKpi(e, k, periodPeers)) {
+          matchedValues.push(qty);
+        }
+      });
+    });
+
+    if (matchedValues.length === 0) {
+      if (forceRecalcKpiIds?.has(k.id) && Number(k.current || 0) !== 0) {
+        changed = true;
+        return { ...k, current: 0 };
+      }
+      return k;
+    }
+
+    const mode = getKpiAggregationMode(k);
+    const sum = matchedValues.reduce((s, v) => s + v, 0);
+    const computedCurrent =
+      mode === "average"
+        ? Number((sum / matchedValues.length).toFixed(1))
+        : Number(sum.toFixed(2));
+
+    if (Math.abs(computedCurrent - Number(k.current || 0)) > 0.001) {
+      changed = true;
+      return { ...k, current: computedCurrent };
+    }
+    return k;
+  });
+
+  return { kpis: nextKpis, changed };
 }
 
 export function computeQualitativeRawPct(qual?: QualitativeAssessment, targetMonth?: string): number {
@@ -330,8 +551,11 @@ export function computeAppraisalBreakdown(u: UserProfile, targetMonth?: string):
 
   const activeKpis = filterKpisByEffectiveMonth(u.kpis, targetMonth);
   const activeQual =
-    isMonthFiltered && targetMonth && u.qualitativeByMonth?.[targetMonth]
-      ? u.qualitativeByMonth[targetMonth]
+    isMonthFiltered && targetMonth
+      ? u.qualitativeByMonth?.[targetMonth] ||
+        (u.qualitative && (!u.qualitative.effectiveMonth || u.qualitative.effectiveMonth === targetMonth)
+          ? u.qualitative
+          : undefined)
       : u.qualitative;
 
   const totalKpiWeight = Number(
@@ -500,16 +724,23 @@ export function computeYearlyAppraisalSummary(u: UserProfile, yearStr?: string):
   const allKpis = u.kpis || [];
   const months: YearlyMonthRow[] = [];
 
+  const currentMonthKey = today().slice(0, 7);
+
   for (let m = 1; m <= 12; m++) {
     const mm = m < 10 ? `0${m}` : `${m}`;
     const monthKey = `${year}-${mm}`;
     const monthLabel = `${MONTH_SHORT_NAMES[m - 1]} ${year}`;
 
-    const monthSpecificKpis = allKpis.filter((k) => k.effectiveMonth === monthKey);
+    const directCoveringKpis = allKpis.filter(
+      (k) => Boolean(k.effectiveMonth) && doesKpiCoverMonth(k, monthKey)
+    );
+    const effectiveKpisForThisMonth = getEffectiveKpisForMonth(allKpis, monthKey);
     const ongoingKpis = allKpis.filter((k) => !k.effectiveMonth);
     const qualForMonth =
       u.qualitativeByMonth?.[monthKey] ||
-      (u.qualitative?.effectiveMonth === monthKey ? u.qualitative : undefined);
+      (u.qualitative && (!u.qualitative.effectiveMonth || u.qualitative.effectiveMonth === monthKey)
+        ? u.qualitative
+        : undefined);
     const wrEvalForMonth =
       u.workReportEvalByMonth?.[monthKey] ||
       (u.workReportEval?.effectiveMonth === monthKey ? u.workReportEval : undefined);
@@ -532,10 +763,14 @@ export function computeYearlyAppraisalSummary(u: UserProfile, yearStr?: string):
         !Number.isNaN(wrEvalForMonth.score)
     );
 
-    const hasMonthData = monthSpecificKpis.length > 0 || hasQualActivity || hasWorkReportEval;
+    const hasActiveCarriedMonth =
+      monthKey <= currentMonthKey && effectiveKpisForThisMonth.some((k) => Boolean(k.effectiveMonth));
+
+    const hasMonthData =
+      directCoveringKpis.length > 0 || hasActiveCarriedMonth || hasQualActivity || hasWorkReportEval;
 
     const br = computeAppraisalBreakdown(u, monthKey);
-    const selfStats = computeSelfAssessmentStats(qualForMonth || u.qualitative, monthKey);
+    const selfStats = computeSelfAssessmentStats(qualForMonth, monthKey);
     const wfStatus: AppraisalWorkflowStatus = qualForMonth?.workflowStatus || "draft";
     const rec = qualForMonth?.recommendation || "Pending Decision";
     const finalized = isMonthFinalized(u, monthKey);
@@ -545,7 +780,7 @@ export function computeYearlyAppraisalSummary(u: UserProfile, yearStr?: string):
       monthLabel,
       hasEvaluation: hasMonthData,
       isEvaluated: hasMonthData,
-      kpiCount: monthSpecificKpis.length || (hasMonthData ? ongoingKpis.length : 0),
+      kpiCount: effectiveKpisForThisMonth.length || (hasMonthData ? ongoingKpis.length : 0),
       quantPoints: hasMonthData ? br.quantPoints : 0,
       quantRawPct: hasMonthData ? br.quantRawPct : 0,
       kpiPoints: hasMonthData ? br.kpiPoints : 0,
@@ -704,10 +939,13 @@ export function escapeHtml(s: unknown): string {
 export function kpiPercent(k: KpiItem): number {
   const target = Number(k.target) || 1;
   const current = Number(k.current) || 0;
-  const raw = k.lowerIsBetter
-    ? (target / Math.max(current, 0.0001)) * 100
-    : (current / target) * 100;
-  return Math.max(0, Math.min(120, raw));
+  if (k.lowerIsBetter) {
+    if (current <= 0) return 0;
+    const raw = (target / current) * 100;
+    return Math.max(0, Math.min(100, raw));
+  }
+  const raw = (current / target) * 100;
+  return Math.max(0, Math.min(100, raw));
 }
 
 export function statusColor(pct: number): string {
