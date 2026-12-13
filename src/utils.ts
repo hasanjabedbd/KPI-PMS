@@ -305,8 +305,8 @@ export function stripVirtualKpiFields(k: ResolvedKpiItem): KpiItem {
     weight: Number(k.weight) || 0,
     ...(k.frequency ? { frequency: k.frequency } : {}),
     ...(typeof k.lowerIsBetter === "boolean" ? { lowerIsBetter: k.lowerIsBetter } : {}),
-    ...(k.deadline ? { deadline: k.deadline } : {}),
-    ...(k.effectiveMonth ? { effectiveMonth: k.effectiveMonth } : {}),
+    ...(k.deadline ? { deadline: normalizeDateString(k.deadline) } : {}),
+    ...(k.effectiveMonth ? { effectiveMonth: normalizeMonthString(k.effectiveMonth) || k.effectiveMonth } : {}),
     ...(typeof k.autoCarryForward === "boolean" ? { autoCarryForward: k.autoCarryForward } : {}),
     ...(k.sourceKpiId ? { sourceKpiId: k.sourceKpiId } : {}),
     ...(k.aggregation ? { aggregation: k.aggregation } : {}),
@@ -982,8 +982,76 @@ export interface DeadlineStatus {
   isMet: boolean;
 }
 
+export function normalizeDateString(val: unknown): string {
+  if (val === null || val === undefined || val === "") return "";
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return val.toISOString().slice(0, 10);
+  }
+  const str = String(val).trim();
+  if (!str) return "";
+
+  // Already ISO YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+
+  // Excel serial date number (e.g. 46387 -> 2026-12-31)
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const num = Number(str);
+    if (num >= 20000 && num <= 80000) {
+      const utcMs = Date.UTC(1899, 11, 30) + Math.floor(num) * 86400000;
+      const d = new Date(utcMs);
+      if (!isNaN(d.getTime())) {
+        return d.toISOString().slice(0, 10);
+      }
+    }
+  }
+
+  // YYYY/MM/DD or YYYY.MM.DD
+  const ymdMatch = str.match(/^(\d{4})[/.](\d{1,2})[/.](\d{1,2})$/);
+  if (ymdMatch) {
+    const [, y, m, d] = ymdMatch;
+    return `${y}-${m.padStart(2, "0")}-${d.padStart(2, "0")}`;
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY (common in BD/UK Excel exports)
+  const dmyMatch = str.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/);
+  if (dmyMatch) {
+    const first = Number(dmyMatch[1]);
+    const second = Number(dmyMatch[2]);
+    const year = dmyMatch[3];
+    // If first > 12 it is definitely DD/MM/YYYY; if second > 12 it is MM/DD/YYYY; default DD/MM/YYYY
+    const day = second > 12 ? second : first;
+    const month = second > 12 ? first : second;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+
+  // Fallback parse for human-readable strings like "31 Dec 2026"
+  const parsed = new Date(str);
+  if (!isNaN(parsed.getTime()) && parsed.getFullYear() >= 2000 && parsed.getFullYear() <= 2100) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, "0");
+    const d = String(parsed.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  return str;
+}
+
+export function normalizeMonthString(val: unknown): string {
+  if (val === null || val === undefined || val === "") return "";
+  const str = String(val).trim();
+  if (!str) return "";
+  if (/^\d{4}-\d{2}$/.test(str)) return str;
+  const fullDate = normalizeDateString(val);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(fullDate)) {
+    return fullDate.slice(0, 7);
+  }
+  return "";
+}
+
 export function getDeadlineStatus(k: KpiItem): DeadlineStatus | null {
-  const rawDate = (k.deadline || "").trim();
+  const rawDate = normalizeDateString(k.deadline);
   if (!rawDate) return null;
 
   const pct = kpiPercent(k);

@@ -63,6 +63,8 @@ import {
   isMonthLockedForRole,
   computeYearlyAppraisalSummary,
   computeSelfAssessmentStats,
+  normalizeDateString,
+  normalizeMonthString,
 } from "./utils";
 
 declare global {
@@ -1060,7 +1062,7 @@ export default function App() {
             "Weight / Marks (Out of 80)": Number(k.weight) || 0,
             "Effective Month": k.effectiveMonth || curMonth,
             "Scoring Direction": k.lowerIsBetter ? "Lower is Better" : "Higher is Better",
-            Deadline: k.deadline || "",
+            Deadline: normalizeDateString(k.deadline),
           });
         });
       });
@@ -1385,8 +1387,9 @@ export default function App() {
         if (directScoreRaw !== "" && !Number.isNaN(Number(directScoreRaw))) {
           b.directScorePct = Math.max(0, Math.min(100, Number(directScoreRaw)));
         }
-        if (effMonth && /^\d{4}-\d{2}$/.test(effMonth)) {
-          b.effectiveMonth = effMonth;
+        const normEffMonth = normalizeMonthString(effMonth);
+        if (normEffMonth) {
+          b.effectiveMonth = normEffMonth;
         }
         if (wrScoreRaw !== "" && !Number.isNaN(Number(wrScoreRaw))) {
           b.workReportScore = Math.max(0, Math.min(80, Number(wrScoreRaw)));
@@ -1428,9 +1431,10 @@ export default function App() {
           "Weight",
           "Marks",
         ]);
-        const effMonth = getRowVal(row, ["Effective Month", "KPI Effective Month", "Month"]) || today().slice(0, 7);
+        const effMonthRaw = getRowVal(row, ["Effective Month", "KPI Effective Month", "Month"]);
+        const effMonth = normalizeMonthString(effMonthRaw) || today().slice(0, 7);
         const dirRaw = getRowVal(row, ["Scoring Direction", "Direction", "Lower Is Better"]).toLowerCase();
-        const deadline = getRowVal(row, ["Deadline", "KPI Deadline", "Due Date"]);
+        const deadline = normalizeDateString(getRowVal(row, ["Deadline", "KPI Deadline", "Due Date"]));
 
         const lowerIsBetter =
           dirRaw.includes("lower") || dirRaw === "true" || dirRaw === "yes" || dirRaw === "1";
@@ -1443,7 +1447,7 @@ export default function App() {
           unit,
           frequency,
           weight: Math.max(1, Number(weightRaw) || 20),
-          effectiveMonth: /^\d{4}-\d{2}$/.test(effMonth) ? effMonth : today().slice(0, 7),
+          effectiveMonth: effMonth,
           lowerIsBetter,
           ...(deadline ? { deadline } : {}),
         });
@@ -5519,7 +5523,7 @@ export default function App() {
                     <span>Deadline:</span>
                     <input
                       type="date"
-                      value={k.deadline || ""}
+                      value={normalizeDateString(k.deadline)}
                       onChange={(e) =>
                         handleUpdateEmployeeKpiDeadline(u, k.id, e.target.value, selectedMonth)
                       }
